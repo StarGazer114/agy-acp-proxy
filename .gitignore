@@ -1,0 +1,18 @@
+# Local runtime config, secrets, state, and logs
+config.json
+sessions.json
+*.tmp
+*.log
+agy-acp-proxy.service
+
+# Compiled binaries and build artifacts
+/agy-acp-proxy
+/agy-acp-proxy.exe
+/bin/
+/dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

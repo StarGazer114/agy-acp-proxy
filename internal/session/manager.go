@@ -1,0 +1,1124 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"agy_acp/internal/acp"
+	"agy_acp/internal/openai"
+)
+
+const (
+	CacheStatusHit     = "HIT"
+	CacheStatusResumed = "RESUMED"
+	CacheStatusMiss    = "MISS"
+)
+
+// TokenTotals tracks cumulative prompt, cached, completion, and reasoning token usage.
+type TokenTotals struct {
+	PromptTokens        int64 `json:"prompt_tokens"`
+	UncachedInputTokens int64 `json:"uncached_input_tokens"`
+	CachedTokens        int64 `json:"cached_tokens"`
+	CachedWriteTokens   int64 `json:"cached_write_tokens"`
+	CompletionTokens    int64 `json:"completion_tokens"`
+	ReasoningTokens     int64 `json:"reasoning_tokens"`
+	TotalTokens         int64 `json:"total_tokens"`
+}
+
+// TokensFromACPUsage converts an ACP usage payload into normalized OpenAI-aligned TokenTotals.
+func TokensFromACPUsage(u *acp.ACPUsage) TokenTotals {
+	if u == nil {
+		return TokenTotals{}
+	}
+	promptTokens := int64(u.InputTokens)
+	if u.TotalTokens == 0 || u.TotalTokens > u.InputTokens+u.OutputTokens {
+		promptTokens = int64(u.InputTokens + u.CachedReadTokens + u.CachedWriteTokens)
+	}
+	total := int64(u.TotalTokens)
+	if total == 0 {
+		total = promptTokens + int64(u.OutputTokens)
+	}
+	return TokenTotals{
+		PromptTokens:        promptTokens,
+		UncachedInputTokens: int64(u.InputTokens),
+		CachedTokens:        int64(u.CachedReadTokens),
+		CachedWriteTokens:   int64(u.CachedWriteTokens),
+		CompletionTokens:    int64(u.OutputTokens),
+		ReasoningTokens:     int64(u.ThoughtTokens),
+		TotalTokens:         total,
+	}
+}
+
+// Add accumulates another TokenTotals into t.
+func (t *TokenTotals) Add(other TokenTotals) {
+	t.PromptTokens += other.PromptTokens
+	t.UncachedInputTokens += other.UncachedInputTokens
+	t.CachedTokens += other.CachedTokens
+	t.CachedWriteTokens += other.CachedWriteTokens
+	t.CompletionTokens += other.CompletionTokens
+	t.ReasoningTokens += other.ReasoningTokens
+	t.TotalTokens += other.TotalTokens
+}
+
+// ModelUsageStats tracks cumulative requests, cache hits, latency, and tokens per model.
+type ModelUsageStats struct {
+	ModelID        string      `json:"model_id"`
+	Requests       int64       `json:"requests"`
+	CacheHits      int64       `json:"cache_hits"`
+	CacheResumes   int64       `json:"cache_resumes"`
+	CacheMisses    int64       `json:"cache_misses"`
+	Errors         int64       `json:"errors"`
+	Tokens         TokenTotals `json:"tokens"`
+	TotalLatencyMs int64       `json:"total_latency_ms"`
+	LastUsedAt     time.Time   `json:"last_used_at"`
+}
+
+// TurnLogEntry captures telemetry for one completed or failed completion request.
+type TurnLogEntry struct {
+	Timestamp       time.Time   `json:"timestamp"`
+	SessionID       string      `json:"session_id"`
+	ModelID         string      `json:"model_id"`
+	Mode            string      `json:"mode"`
+	CacheStatus     string      `json:"cache_status"`
+	MatchedMessages int         `json:"matched_messages"`
+	TotalMessages   int         `json:"total_messages"`
+	Stream          bool        `json:"stream"`
+	LatencyMs       int64       `json:"latency_ms"`
+	Tokens          TokenTotals `json:"tokens"`
+	FinishReason    string      `json:"finish_reason,omitempty"`
+	Error           string      `json:"error,omitempty"`
+}
+
+// SessionRecord stores committed conversation fingerprints and metadata for one ACP session.
+type SessionRecord struct {
+	SessionID      string      `json:"session_id"`
+	ExplicitKey    string      `json:"explicit_key,omitempty"`
+	Mode           string      `json:"mode"`
+	Cwd            string      `json:"cwd"`
+	ModelID        string      `json:"model_id"`
+	SystemPrompt   string      `json:"system_prompt,omitempty"`
+	SystemHash     string      `json:"system_hash"`
+	MsgHashes      []string    `json:"msg_hashes"`
+	OpenInACP      bool        `json:"-"`
+	CreatedAt      time.Time   `json:"created_at"`
+	LastUsedAt     time.Time   `json:"last_used_at"`
+	HitCount       int64       `json:"hit_count"`
+	TurnCount      int64       `json:"turn_count"`
+	Tokens         TokenTotals `json:"tokens"`
+	TotalLatencyMs int64       `json:"total_latency_ms"`
+	LastLatencyMs  int64       `json:"last_latency_ms"`
+
+	turnMu   sync.Mutex
+	inFlight bool
+}
+
+// HeadHash returns the latest cumulative hash committed to this session.
+func (s *SessionRecord) HeadHash() string {
+	if len(s.MsgHashes) == 0 {
+		return ""
+	}
+	return s.MsgHashes[len(s.MsgHashes)-1]
+}
+
+// RoutedTurn represents an acquired session ready to execute a single prompt turn.
+type RoutedTurn struct {
+	Record        *SessionRecord
+	Fingerprint   *RequestFingerprint
+	ExplicitKey   string
+	ModelID       string
+	CacheStatus   string
+	MatchedCount  int
+	TotalCount    int
+	DeltaMessages []openai.ChatMessage
+	IsFullReplay  bool
+}
+
+// ManagerStats tracks cache hit metrics, active session counts, and aggregate token usage.
+type ManagerStats struct {
+	TotalRequests    int64       `json:"total_requests"`
+	CacheHits        int64       `json:"cache_hits"`
+	CacheResumes     int64       `json:"cache_resumes"`
+	CacheMisses      int64       `json:"cache_misses"`
+	Errors           int64       `json:"errors"`
+	OpenSessions     int         `json:"open_sessions"`
+	TrackedSessions  int         `json:"tracked_sessions"`
+	SessionStorePath string      `json:"session_store_path"`
+	Tokens           TokenTotals `json:"tokens"`
+}
+
+type persistedStore struct {
+	Version       int                         `json:"version"`
+	UpdatedAt     time.Time                   `json:"updated_at"`
+	TotalRequests int64                       `json:"total_requests,omitempty"`
+	CacheHits     int64                       `json:"cache_hits,omitempty"`
+	CacheResumes  int64                       `json:"cache_resumes,omitempty"`
+	CacheMisses   int64                       `json:"cache_misses,omitempty"`
+	Errors        int64                       `json:"errors,omitempty"`
+	GlobalTokens  TokenTotals                 `json:"global_tokens,omitempty"`
+	ModelStats    map[string]*ModelUsageStats `json:"model_stats,omitempty"`
+	RecentTurns   []TurnLogEntry              `json:"recent_turns,omitempty"`
+	Sessions      []*SessionRecord            `json:"sessions"`
+}
+
+// Manager routes OpenAI requests to existing `agy` ACP sessions on prefix cache hits,
+// manages persistence across proxy restarts, and evicts idle sessions.
+type Manager struct {
+	acpClient           *acp.Client
+	storePath           string
+	maxOpenSessions     int
+	idleCloseTTL        time.Duration
+	persistTTL          time.Duration
+	recentRequestsLimit int
+	debug               bool
+
+	mu            sync.RWMutex
+	sessions      map[string]*SessionRecord
+	explicitIndex map[string]string
+	modelStats    map[string]*ModelUsageStats
+	recentTurns   []TurnLogEntry
+	stats         ManagerStats
+}
+
+// NewManager creates a session cache manager and loads any persisted session metadata from disk.
+func NewManager(
+	acpClient *acp.Client,
+	storePath string,
+	maxOpenSessions int,
+	idleCloseTTL time.Duration,
+	persistTTL time.Duration,
+	debug bool,
+) (*Manager, error) {
+	m := &Manager{
+		acpClient:           acpClient,
+		storePath:           storePath,
+		maxOpenSessions:     maxOpenSessions,
+		idleCloseTTL:        idleCloseTTL,
+		persistTTL:          persistTTL,
+		recentRequestsLimit: 100,
+		debug:               debug,
+		sessions:            map[string]*SessionRecord{},
+		explicitIndex:       map[string]string{},
+		modelStats:          map[string]*ModelUsageStats{},
+		stats: ManagerStats{
+			SessionStorePath: storePath,
+		},
+	}
+	if err := m.loadStore(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// UpdateRuntimeConfig hot-reloads session pool and telemetry retention settings.
+func (m *Manager) UpdateRuntimeConfig(maxOpen int, idleCloseTTL, persistTTL time.Duration, recentLimit int, debug bool) {
+	m.mu.Lock()
+	if maxOpen > 0 {
+		m.maxOpenSessions = maxOpen
+	}
+	if idleCloseTTL > 0 {
+		m.idleCloseTTL = idleCloseTTL
+	}
+	if persistTTL > 0 {
+		m.persistTTL = persistTTL
+	}
+	if recentLimit > 0 {
+		m.recentRequestsLimit = recentLimit
+		if len(m.recentTurns) > recentLimit {
+			m.recentTurns = append([]TurnLogEntry(nil), m.recentTurns[:recentLimit]...)
+		}
+	}
+	m.debug = debug
+	m.mu.Unlock()
+}
+
+// StartJanitor periodically closes idle open ACP sessions (`session/close`) and purges expired records.
+func (m *Manager) StartJanitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 1 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.runCleanupPass(ctx)
+			}
+		}
+	}()
+}
+
+// AcquireAndRoute locates a matching cached session (by explicit key or longest prefix hash),
+// resumes or creates the underlying ACP session, applies model/config, and locks the session for one turn.
+func (m *Manager) AcquireAndRoute(
+	ctx context.Context,
+	fp *RequestFingerprint,
+	explicitKey string,
+	requestedModel string,
+	reasoningEffort string,
+) (*RoutedTurn, error) {
+	candidate, matchedCount := m.claimCandidate(fp, explicitKey)
+
+	if candidate != nil {
+		candidate.turnMu.Lock()
+		turn, err := m.activateCandidate(ctx, candidate, matchedCount, fp, explicitKey, requestedModel, reasoningEffort)
+		if err == nil {
+			return turn, nil
+		}
+		// Resume failed or invalidated; release lock and remove stale record before fallback to fresh session.
+		m.releaseAndDeleteStale(candidate)
+		if m.debug {
+			log.Printf("[session] resume failed for %s (%v); falling back to new session", candidate.SessionID, err)
+		}
+	}
+
+	return m.createFreshTurn(ctx, fp, explicitKey, requestedModel, reasoningEffort)
+}
+
+func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*SessionRecord, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if explicitKey != "" {
+		if sid, ok := m.explicitIndex[explicitKey]; ok {
+			if s, exists := m.sessions[sid]; exists && !s.inFlight && matchesPrefix(s, fp) {
+				s.inFlight = true
+				return s, len(s.MsgHashes)
+			}
+		}
+	}
+
+	var best *SessionRecord
+	bestLen := 0
+	for _, s := range m.sessions {
+		if s.inFlight || !matchesPrefix(s, fp) {
+			continue
+		}
+		l := len(s.MsgHashes)
+		if l > bestLen || (l == bestLen && best != nil && s.LastUsedAt.After(best.LastUsedAt)) {
+			best = s
+			bestLen = l
+		}
+	}
+	if best == nil {
+		return nil, 0
+	}
+	best.inFlight = true
+	return best, bestLen
+}
+
+func matchesPrefix(s *SessionRecord, fp *RequestFingerprint) bool {
+	if s.SystemHash != fp.SystemHash {
+		return false
+	}
+	n := len(s.MsgHashes)
+	if n == 0 || n >= len(fp.ConvMessages) {
+		return false
+	}
+	return fp.Hashes[n-1] == s.HeadHash()
+}
+
+func (m *Manager) activateCandidate(
+	ctx context.Context,
+	s *SessionRecord,
+	matchedCount int,
+	fp *RequestFingerprint,
+	explicitKey string,
+	requestedModel string,
+	reasoningEffort string,
+) (*RoutedTurn, error) {
+	cacheStatus := CacheStatusHit
+	if !s.OpenInACP {
+		if err := m.evictIfNeeded(ctx); err != nil && m.debug {
+			log.Printf("[session] eviction warning: %v", err)
+		}
+		res, err := m.acpClient.ResumeSession(ctx, s.SessionID, s.Cwd, s.Mode)
+		if err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if res.SessionID != "" && res.SessionID != s.SessionID {
+			delete(m.sessions, s.SessionID)
+			s.SessionID = res.SessionID
+			m.sessions[s.SessionID] = s
+		}
+		s.OpenInACP = true
+		m.mu.Unlock()
+		cacheStatus = CacheStatusResumed
+	}
+
+	effectiveModel := requestedModel
+	if effectiveModel == "" {
+		effectiveModel = s.ModelID
+	}
+	if err := m.acpClient.ApplyModelAndConfig(ctx, s.SessionID, effectiveModel, reasoningEffort, s.Mode); err != nil {
+		return nil, err
+	}
+
+	delta := make([]openai.ChatMessage, len(fp.ConvMessages)-matchedCount)
+	copy(delta, fp.ConvMessages[matchedCount:])
+
+	m.mu.Lock()
+	s.ModelID = effectiveModel
+	if explicitKey != "" {
+		s.ExplicitKey = explicitKey
+		m.explicitIndex[explicitKey] = s.SessionID
+	}
+	m.stats.TotalRequests++
+	if cacheStatus == CacheStatusHit {
+		m.stats.CacheHits++
+	} else {
+		m.stats.CacheResumes++
+	}
+	m.mu.Unlock()
+
+	return &RoutedTurn{
+		Record:        s,
+		Fingerprint:   fp,
+		ExplicitKey:   explicitKey,
+		ModelID:       effectiveModel,
+		CacheStatus:   cacheStatus,
+		MatchedCount:  matchedCount,
+		TotalCount:    len(fp.ConvMessages),
+		DeltaMessages: delta,
+		IsFullReplay:  false,
+	}, nil
+}
+
+func (m *Manager) releaseAndDeleteStale(s *SessionRecord) {
+	m.mu.Lock()
+	if cur, ok := m.sessions[s.SessionID]; ok && cur == s {
+		delete(m.sessions, s.SessionID)
+		if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
+			delete(m.explicitIndex, s.ExplicitKey)
+		}
+	}
+	s.inFlight = false
+	m.mu.Unlock()
+	s.turnMu.Unlock()
+}
+
+func (m *Manager) createFreshTurn(
+	ctx context.Context,
+	fp *RequestFingerprint,
+	explicitKey string,
+	requestedModel string,
+	reasoningEffort string,
+) (*RoutedTurn, error) {
+	if err := m.evictIfNeeded(ctx); err != nil && m.debug {
+		log.Printf("[session] eviction warning: %v", err)
+	}
+
+	res, err := m.acpClient.NewSession(ctx, fp.Cwd, fp.FullSystemInstructions, fp.Mode)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveModel := requestedModel
+	if effectiveModel == "" {
+		effectiveModel = res.Models.CurrentModelID
+	}
+	if err := m.acpClient.ApplyModelAndConfig(ctx, res.SessionID, effectiveModel, reasoningEffort, fp.Mode); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, res.SessionID)
+		cancel()
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	rec := &SessionRecord{
+		SessionID:    res.SessionID,
+		ExplicitKey:  explicitKey,
+		Mode:         fp.Mode,
+		Cwd:          fp.Cwd,
+		ModelID:      effectiveModel,
+		SystemPrompt: fp.UserSystemPrompt,
+		SystemHash:   fp.SystemHash,
+		OpenInACP:    true,
+		CreatedAt:    now,
+		LastUsedAt:   now,
+		inFlight:     true,
+	}
+	rec.turnMu.Lock()
+
+	m.mu.Lock()
+	m.sessions[rec.SessionID] = rec
+	if explicitKey != "" {
+		rec.ExplicitKey = explicitKey
+		m.explicitIndex[explicitKey] = rec.SessionID
+	}
+	m.stats.TotalRequests++
+	m.stats.CacheMisses++
+	m.mu.Unlock()
+
+	delta := make([]openai.ChatMessage, len(fp.ConvMessages))
+	copy(delta, fp.ConvMessages)
+
+	return &RoutedTurn{
+		Record:        rec,
+		Fingerprint:   fp,
+		ExplicitKey:   explicitKey,
+		ModelID:       effectiveModel,
+		CacheStatus:   CacheStatusMiss,
+		MatchedCount:  0,
+		TotalCount:    len(fp.ConvMessages),
+		DeltaMessages: delta,
+		IsFullReplay:  len(fp.ConvMessages) > 1,
+	}, nil
+}
+
+// CommitTurn records the completed turn without usage metrics (kept for backward compatibility).
+func (m *Manager) CommitTurn(turn *RoutedTurn, assistantText string, toolCalls []openai.ToolCall) {
+	m.CommitTurnWithUsage(turn, assistantText, toolCalls, nil, false, "stop", 0)
+}
+
+// CommitTurnWithUsage records the completed turn's hashes, token usage, latency,
+// and model telemetry, persists the store to disk, and releases the session lock.
+func (m *Manager) CommitTurnWithUsage(
+	turn *RoutedTurn,
+	assistantText string,
+	toolCalls []openai.ToolCall,
+	acpUsage *acp.ACPUsage,
+	stream bool,
+	finishReason string,
+	latency time.Duration,
+) {
+	if turn == nil || turn.Record == nil {
+		return
+	}
+	s := turn.Record
+	now := time.Now().UTC()
+	latencyMs := latency.Milliseconds()
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+	turnTokens := TokensFromACPUsage(acpUsage)
+
+	m.mu.Lock()
+	newHashes := make([]string, 0, len(turn.Fingerprint.Hashes)+1)
+	newHashes = append(newHashes, turn.Fingerprint.Hashes...)
+
+	head := newHashes[len(newHashes)-1]
+	assistantDigest := AssistantMessageDigest(assistantText, toolCalls)
+	newHashes = append(newHashes, ChainHash(head, assistantDigest))
+
+	s.MsgHashes = newHashes
+	s.LastUsedAt = now
+	s.TurnCount++
+	s.TotalLatencyMs += latencyMs
+	s.LastLatencyMs = latencyMs
+	s.Tokens.Add(turnTokens)
+	if turn.CacheStatus == CacheStatusHit || turn.CacheStatus == CacheStatusResumed {
+		s.HitCount++
+	}
+	s.inFlight = false
+
+	m.stats.Tokens.Add(turnTokens)
+
+	ms := m.getOrCreateModelStatsLocked(turn.ModelID)
+	ms.Requests++
+	switch turn.CacheStatus {
+	case CacheStatusHit:
+		ms.CacheHits++
+	case CacheStatusResumed:
+		ms.CacheResumes++
+	default:
+		ms.CacheMisses++
+	}
+	ms.Tokens.Add(turnTokens)
+	ms.TotalLatencyMs += latencyMs
+	ms.LastUsedAt = now
+
+	m.prependTurnLogLocked(TurnLogEntry{
+		Timestamp:       now,
+		SessionID:       s.SessionID,
+		ModelID:         turn.ModelID,
+		Mode:            s.Mode,
+		CacheStatus:     turn.CacheStatus,
+		MatchedMessages: turn.MatchedCount,
+		TotalMessages:   turn.TotalCount,
+		Stream:          stream,
+		LatencyMs:       latencyMs,
+		Tokens:          turnTokens,
+		FinishReason:    finishReason,
+	})
+
+	snapshot := m.snapshotLocked()
+	m.mu.Unlock()
+
+	s.turnMu.Unlock()
+
+	if err := m.saveSnapshot(snapshot); err != nil && m.debug {
+		log.Printf("[session] persist store failed: %v", err)
+	}
+}
+
+// AbortTurn releases the session lock after an error without logging telemetry.
+func (m *Manager) AbortTurn(turn *RoutedTurn, invalidate bool) {
+	m.abortTurnInternal(turn, invalidate, false, 0, nil, false)
+}
+
+// AbortTurnWithError records a failed turn in telemetry, releases the lock, and drops invalidated sessions.
+func (m *Manager) AbortTurnWithError(
+	turn *RoutedTurn,
+	invalidate bool,
+	stream bool,
+	latency time.Duration,
+	err error,
+) {
+	m.abortTurnInternal(turn, invalidate, stream, latency, err, true)
+}
+
+func (m *Manager) abortTurnInternal(
+	turn *RoutedTurn,
+	invalidate bool,
+	stream bool,
+	latency time.Duration,
+	turnErr error,
+	recordTelemetry bool,
+) {
+	if turn == nil || turn.Record == nil {
+		return
+	}
+	s := turn.Record
+	now := time.Now().UTC()
+	latencyMs := latency.Milliseconds()
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+
+	var closeID string
+	var snapshot persistedStore
+
+	m.mu.Lock()
+	if recordTelemetry {
+		m.stats.Errors++
+		ms := m.getOrCreateModelStatsLocked(turn.ModelID)
+		ms.Requests++
+		ms.Errors++
+		ms.TotalLatencyMs += latencyMs
+		ms.LastUsedAt = now
+
+		errMsg := ""
+		if turnErr != nil {
+			errMsg = turnErr.Error()
+		}
+		m.prependTurnLogLocked(TurnLogEntry{
+			Timestamp:       now,
+			SessionID:       s.SessionID,
+			ModelID:         turn.ModelID,
+			Mode:            s.Mode,
+			CacheStatus:     turn.CacheStatus,
+			MatchedMessages: turn.MatchedCount,
+			TotalMessages:   turn.TotalCount,
+			Stream:          stream,
+			LatencyMs:       latencyMs,
+			Error:           errMsg,
+		})
+	}
+
+	if invalidate || len(s.MsgHashes) == 0 {
+		if s.OpenInACP {
+			closeID = s.SessionID
+		}
+		delete(m.sessions, s.SessionID)
+		if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
+			delete(m.explicitIndex, s.ExplicitKey)
+		}
+	}
+	s.inFlight = false
+	if recordTelemetry {
+		snapshot = m.snapshotLocked()
+	}
+	m.mu.Unlock()
+
+	s.turnMu.Unlock()
+
+	if closeID != "" {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, closeID)
+		cancel()
+	}
+	if recordTelemetry {
+		_ = m.saveSnapshot(snapshot)
+	}
+}
+
+func (m *Manager) getOrCreateModelStatsLocked(modelID string) *ModelUsageStats {
+	key := strings.TrimSpace(modelID)
+	if key == "" {
+		key = "(default)"
+	}
+	ms, ok := m.modelStats[key]
+	if !ok {
+		ms = &ModelUsageStats{ModelID: key}
+		m.modelStats[key] = ms
+	}
+	return ms
+}
+
+func (m *Manager) prependTurnLogLocked(entry TurnLogEntry) {
+	limit := m.recentRequestsLimit
+	if limit <= 0 {
+		limit = 100
+	}
+	updated := make([]TurnLogEntry, 0, len(m.recentTurns)+1)
+	updated = append(updated, entry)
+	updated = append(updated, m.recentTurns...)
+	if len(updated) > limit {
+		updated = updated[:limit]
+	}
+	m.recentTurns = updated
+}
+
+func (m *Manager) evictIfNeeded(ctx context.Context) error {
+	m.mu.Lock()
+	var openIdle []*SessionRecord
+	openCount := 0
+	for _, s := range m.sessions {
+		if s.OpenInACP {
+			openCount++
+			if !s.inFlight {
+				openIdle = append(openIdle, s)
+			}
+		}
+	}
+	if openCount < m.maxOpenSessions || len(openIdle) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	sort.Slice(openIdle, func(i, j int) bool {
+		return openIdle[i].LastUsedAt.Before(openIdle[j].LastUsedAt)
+	})
+	victim := openIdle[0]
+	victim.inFlight = true
+	m.mu.Unlock()
+
+	victim.turnMu.Lock()
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := m.acpClient.CloseSession(closeCtx, victim.SessionID)
+	cancel()
+
+	m.mu.Lock()
+	victim.OpenInACP = false
+	victim.inFlight = false
+	m.mu.Unlock()
+	victim.turnMu.Unlock()
+	return err
+}
+
+func (m *Manager) runCleanupPass(ctx context.Context) {
+	now := time.Now().UTC()
+	var toClose []*SessionRecord
+
+	m.mu.Lock()
+	changed := false
+	for sid, s := range m.sessions {
+		if s.inFlight {
+			continue
+		}
+		if now.Sub(s.LastUsedAt) > m.persistTTL {
+			if s.OpenInACP {
+				s.inFlight = true
+				toClose = append(toClose, s)
+			} else {
+				delete(m.sessions, sid)
+				if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == sid {
+					delete(m.explicitIndex, s.ExplicitKey)
+				}
+				changed = true
+			}
+			continue
+		}
+		if s.OpenInACP && now.Sub(s.LastUsedAt) > m.idleCloseTTL {
+			s.inFlight = true
+			toClose = append(toClose, s)
+		}
+	}
+	var snapshot persistedStore
+	if changed {
+		snapshot = m.snapshotLocked()
+	}
+	m.mu.Unlock()
+
+	if changed {
+		_ = m.saveSnapshot(snapshot)
+	}
+
+	for _, s := range toClose {
+		s.turnMu.Lock()
+		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, s.SessionID)
+		cancel()
+
+		m.mu.Lock()
+		s.OpenInACP = false
+		s.inFlight = false
+		if now.Sub(s.LastUsedAt) > m.persistTTL {
+			delete(m.sessions, s.SessionID)
+			if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
+				delete(m.explicitIndex, s.ExplicitKey)
+			}
+		}
+		snap := m.snapshotLocked()
+		m.mu.Unlock()
+		s.turnMu.Unlock()
+		_ = m.saveSnapshot(snap)
+	}
+}
+
+// Stats returns a snapshot of cache hit statistics and tracked session counts.
+func (m *Manager) Stats() ManagerStats {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.stats
+	out.TrackedSessions = len(m.sessions)
+	open := 0
+	for _, s := range m.sessions {
+		if s.OpenInACP {
+			open++
+		}
+	}
+	out.OpenSessions = open
+	return out
+}
+
+// SessionInfo is a public diagnostic view of a tracked session.
+type SessionInfo struct {
+	SessionID      string      `json:"session_id"`
+	ExplicitKey    string      `json:"explicit_key,omitempty"`
+	Mode           string      `json:"mode"`
+	Cwd            string      `json:"cwd"`
+	ModelID        string      `json:"model_id"`
+	MessageCount   int         `json:"message_count"`
+	OpenInACP      bool        `json:"open_in_acp"`
+	HitCount       int64       `json:"hit_count"`
+	TurnCount      int64       `json:"turn_count"`
+	Tokens         TokenTotals `json:"tokens"`
+	TotalLatencyMs int64       `json:"total_latency_ms"`
+	LastLatencyMs  int64       `json:"last_latency_ms"`
+	CreatedAt      time.Time   `json:"created_at"`
+	LastUsedAt     time.Time   `json:"last_used_at"`
+}
+
+// ListSessions returns tracked sessions sorted by most recently used.
+func (m *Manager) ListSessions() []SessionInfo {
+	m.mu.RLock()
+	out := make([]SessionInfo, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		out = append(out, SessionInfo{
+			SessionID:      s.SessionID,
+			ExplicitKey:    s.ExplicitKey,
+			Mode:           s.Mode,
+			Cwd:            s.Cwd,
+			ModelID:        s.ModelID,
+			MessageCount:   len(s.MsgHashes),
+			OpenInACP:      s.OpenInACP,
+			HitCount:       s.HitCount,
+			TurnCount:      s.TurnCount,
+			Tokens:         s.Tokens,
+			TotalLatencyMs: s.TotalLatencyMs,
+			LastLatencyMs:  s.LastLatencyMs,
+			CreatedAt:      s.CreatedAt,
+			LastUsedAt:     s.LastUsedAt,
+		})
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastUsedAt.After(out[j].LastUsedAt)
+	})
+	return out
+}
+
+// ModelStats returns per-model telemetry sorted by total tokens descending, then requests descending.
+func (m *Manager) ModelStats() []ModelUsageStats {
+	m.mu.RLock()
+	out := make([]ModelUsageStats, 0, len(m.modelStats))
+	for _, ms := range m.modelStats {
+		out = append(out, *ms)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Tokens.TotalTokens != out[j].Tokens.TotalTokens {
+			return out[i].Tokens.TotalTokens > out[j].Tokens.TotalTokens
+		}
+		if out[i].Requests != out[j].Requests {
+			return out[i].Requests > out[j].Requests
+		}
+		return out[i].ModelID < out[j].ModelID
+	})
+	return out
+}
+
+// RecentTurns returns the recent turn telemetry entries (newest first).
+func (m *Manager) RecentTurns() []TurnLogEntry {
+	m.mu.RLock()
+	out := make([]TurnLogEntry, len(m.recentTurns))
+	copy(out, m.recentTurns)
+	m.mu.RUnlock()
+	return out
+}
+
+// ResetStats clears aggregate counters, per-model token totals, and recent turn logs
+// without discarding cached session hash chains.
+func (m *Manager) ResetStats() {
+	m.mu.Lock()
+	m.stats = ManagerStats{
+		SessionStorePath: m.storePath,
+	}
+	m.modelStats = map[string]*ModelUsageStats{}
+	m.recentTurns = nil
+	for _, s := range m.sessions {
+		s.HitCount = 0
+		s.TurnCount = 0
+		s.Tokens = TokenTotals{}
+		s.TotalLatencyMs = 0
+		s.LastLatencyMs = 0
+	}
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+	_ = m.saveSnapshot(snap)
+}
+
+// CloseOpenSession closes an active session in the ACP server (`session/close`) to free RAM
+// while preserving its hash chain on disk for future `session/resume`.
+func (m *Manager) CloseOpenSession(ctx context.Context, sessionID string) bool {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	if !s.OpenInACP {
+		m.mu.Unlock()
+		return true
+	}
+	if s.inFlight {
+		m.mu.Unlock()
+		return false
+	}
+	s.inFlight = true
+	m.mu.Unlock()
+
+	s.turnMu.Lock()
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_ = m.acpClient.CloseSession(closeCtx, sessionID)
+	cancel()
+
+	m.mu.Lock()
+	s.OpenInACP = false
+	s.inFlight = false
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+	s.turnMu.Unlock()
+
+	_ = m.saveSnapshot(snap)
+	return true
+}
+
+// DeleteSession closes and removes one session by ID.
+func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.sessions, sessionID)
+	if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == sessionID {
+		delete(m.explicitIndex, s.ExplicitKey)
+	}
+	needClose := s.OpenInACP
+	s.OpenInACP = false
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+
+	if needClose {
+		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, sessionID)
+		cancel()
+	}
+	_ = m.saveSnapshot(snap)
+	return true
+}
+
+// ClearAll closes all open ACP sessions and clears the persisted session cache.
+func (m *Manager) ClearAll(ctx context.Context) int {
+	m.mu.Lock()
+	var openIDs []string
+	count := len(m.sessions)
+	for sid, s := range m.sessions {
+		if s.OpenInACP {
+			openIDs = append(openIDs, sid)
+		}
+	}
+	m.sessions = map[string]*SessionRecord{}
+	m.explicitIndex = map[string]string{}
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+
+	for _, sid := range openIDs {
+		closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, sid)
+		cancel()
+	}
+	_ = m.saveSnapshot(snap)
+	return count
+}
+
+// Shutdown persists all tracked sessions and closes open ACP sessions cleanly.
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.Lock()
+	snap := m.snapshotLocked()
+	var openIDs []string
+	for sid, s := range m.sessions {
+		if s.OpenInACP {
+			openIDs = append(openIDs, sid)
+			s.OpenInACP = false
+		}
+	}
+	m.mu.Unlock()
+
+	_ = m.saveSnapshot(snap)
+	for _, sid := range openIDs {
+		closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, sid)
+		cancel()
+	}
+}
+
+func (m *Manager) loadStore() error {
+	if strings.TrimSpace(m.storePath) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(m.storePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read session store %s: %w", m.storePath, err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
+
+	var store persistedStore
+	if err := json.Unmarshal(data, &store); err != nil {
+		return fmt.Errorf("parse session store %s: %w", m.storePath, err)
+	}
+
+	m.stats.TotalRequests = store.TotalRequests
+	m.stats.CacheHits = store.CacheHits
+	m.stats.CacheResumes = store.CacheResumes
+	m.stats.CacheMisses = store.CacheMisses
+	m.stats.Errors = store.Errors
+	m.stats.Tokens = store.GlobalTokens
+	for k, ms := range store.ModelStats {
+		if ms != nil && k != "" {
+			copied := *ms
+			m.modelStats[k] = &copied
+		}
+	}
+	if len(store.RecentTurns) > 0 {
+		limit := m.recentRequestsLimit
+		if limit <= 0 || len(store.RecentTurns) <= limit {
+			limit = len(store.RecentTurns)
+		}
+		m.recentTurns = append([]TurnLogEntry(nil), store.RecentTurns[:limit]...)
+	}
+
+	now := time.Now().UTC()
+	for _, s := range store.Sessions {
+		if s == nil || s.SessionID == "" || len(s.MsgHashes) == 0 {
+			continue
+		}
+		if now.Sub(s.LastUsedAt) > m.persistTTL {
+			continue
+		}
+		s.OpenInACP = false
+		s.inFlight = false
+		m.sessions[s.SessionID] = s
+		if s.ExplicitKey != "" {
+			m.explicitIndex[s.ExplicitKey] = s.SessionID
+		}
+	}
+	return nil
+}
+
+func (m *Manager) snapshotLocked() persistedStore {
+	list := make([]*SessionRecord, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if len(s.MsgHashes) == 0 {
+			continue
+		}
+		copied := &SessionRecord{
+			SessionID:      s.SessionID,
+			ExplicitKey:    s.ExplicitKey,
+			Mode:           s.Mode,
+			Cwd:            s.Cwd,
+			ModelID:        s.ModelID,
+			SystemPrompt:   s.SystemPrompt,
+			SystemHash:     s.SystemHash,
+			MsgHashes:      append([]string(nil), s.MsgHashes...),
+			CreatedAt:      s.CreatedAt,
+			LastUsedAt:     s.LastUsedAt,
+			HitCount:       s.HitCount,
+			TurnCount:      s.TurnCount,
+			Tokens:         s.Tokens,
+			TotalLatencyMs: s.TotalLatencyMs,
+			LastLatencyMs:  s.LastLatencyMs,
+		}
+		list = append(list, copied)
+	}
+	modelStatsCopy := make(map[string]*ModelUsageStats, len(m.modelStats))
+	for k, ms := range m.modelStats {
+		copied := *ms
+		modelStatsCopy[k] = &copied
+	}
+	return persistedStore{
+		Version:       2,
+		UpdatedAt:     time.Now().UTC(),
+		TotalRequests: m.stats.TotalRequests,
+		CacheHits:     m.stats.CacheHits,
+		CacheResumes:  m.stats.CacheResumes,
+		CacheMisses:   m.stats.CacheMisses,
+		Errors:        m.stats.Errors,
+		GlobalTokens:  m.stats.Tokens,
+		ModelStats:    modelStatsCopy,
+		RecentTurns:   append([]TurnLogEntry(nil), m.recentTurns...),
+		Sessions:      list,
+	}
+}
+
+func (m *Manager) saveSnapshot(store persistedStore) error {
+	if strings.TrimSpace(m.storePath) == "" {
+		return nil
+	}
+	dir := filepath.Dir(m.storePath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmpPath := m.storePath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, m.storePath)
+}

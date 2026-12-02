@@ -1,0 +1,32 @@
+{
+  "listen_addr": "127.0.0.1:8318",
+  "api_key": "",
+  "cors_allow_origin": "*",
+  "webui_enabled": true,
+  "webui_base_path": "/ui",
+  "webui_require_api_key": true,
+  "agy_bin": "",
+  "agy_extra_args": [],
+  "default_mode": "gateway",
+  "thinking_format": "reasoning_content",
+  "default_model": "",
+  "model_aliases": {
+    "gpt-4o": "gemini-4-neon-high",
+    "gpt-4o-mini": "gemini-4-hydrogen-low",
+    "claude-3-5-sonnet": "claude-sonnet-5-5-medium"
+  },
+  "stream_include_usage_by_default": true,
+  "workspace_dir": "",
+  "gateway_workspace_dir": "/tmp/agy-acp-gateway-workspace",
+  "session_store_path": "./sessions.json",
+  "max_open_sessions": 64,
+  "idle_close_ttl_seconds": 1800,
+  "session_persist_ttl_seconds": 86400,
+  "janitor_interval_seconds": 60,
+  "recent_requests_limit": 100,
+  "request_timeout_seconds": 600,
+  "prompt_chunk_max_bytes": 153600,
+  "sse_heartbeat_seconds": 15,
+  "quota_cache_ttl_seconds": 60,
+  "debug": false
+}

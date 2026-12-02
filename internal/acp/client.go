@@ -1,0 +1,748 @@
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const defaultWorkspaceForProbe = "/tmp"
+
+// Client manages a multiplexed JSON-RPC 2.0 stdio connection to a local `agy acp` process.
+type Client struct {
+	binPath   string
+	baseArgs  []string
+	debug     bool
+	connMu    sync.Mutex
+	writeMu   sync.Mutex
+	stateMu   sync.RWMutex
+	nextID    int64
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	doneCh    chan struct{}
+	connected bool
+	agentInfo AgentInfo
+	catalog   ModelCatalog
+
+	pendingMu sync.Mutex
+	pending   map[string]chan RPCMessage
+
+	updatesMu sync.RWMutex
+	updates   map[string]func(SessionUpdatePayload)
+
+	policyMu       sync.RWMutex
+	sessionModes   map[string]string
+	stderrRingMu   sync.Mutex
+	stderrRing     []string
+	closing        bool
+}
+
+// NewAgyClient constructs an ACP client targeting `<binPath> acp [extraArgs...]`.
+func NewAgyClient(binPath string, extraArgs []string, debug bool) *Client {
+	args := make([]string, 0, 1+len(extraArgs))
+	args = append(args, "acp")
+	args = append(args, extraArgs...)
+	return NewCustomClient(binPath, args, debug)
+}
+
+// NewCustomClient constructs an ACP client with explicit command arguments (useful for tests).
+func NewCustomClient(binPath string, args []string, debug bool) *Client {
+	copied := make([]string, len(args))
+	copy(copied, args)
+	return &Client{
+		binPath:      binPath,
+		baseArgs:     copied,
+		debug:        debug,
+		pending:      map[string]chan RPCMessage{},
+		updates:      map[string]func(SessionUpdatePayload){},
+		sessionModes: map[string]string{},
+	}
+}
+
+// EnsureConnected starts `agy acp` and completes the `initialize` handshake if not already connected.
+func (c *Client) EnsureConnected(ctx context.Context) error {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+
+	if c.isAliveLocked() {
+		return nil
+	}
+	if c.closing {
+		return fmt.Errorf("acp client is shutting down")
+	}
+	return c.startLocked(ctx)
+}
+
+func (c *Client) isAliveLocked() bool {
+	if !c.connected || c.doneCh == nil {
+		return false
+	}
+	select {
+	case <-c.doneCh:
+		c.connected = false
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *Client) startLocked(ctx context.Context) error {
+	cmd := exec.Command(c.binPath, c.baseArgs...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open acp stdin: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("open acp stdout: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return fmt.Errorf("open acp stderr: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s %v: %w", c.binPath, c.baseArgs, err)
+	}
+
+	c.cmd = cmd
+	c.stdin = stdin
+	c.doneCh = make(chan struct{})
+	c.connected = true
+
+	go c.readStderr(stderr)
+	go c.readLoop(stdout, cmd, c.doneCh)
+
+	initParams := InitializeParams{
+		ProtocolVersion:    1,
+		ClientCapabilities: map[string]interface{}{},
+	}
+	var initRes InitializeResult
+	if err := c.call(ctx, "initialize", initParams, &initRes); err != nil {
+		c.terminateLocked()
+		return fmt.Errorf("acp initialize failed (%s): %w", c.recentStderr(), err)
+	}
+
+	c.stateMu.Lock()
+	c.agentInfo = initRes.AgentInfo
+	c.stateMu.Unlock()
+
+	if c.debug {
+		log.Printf("[acp] connected: %s %s (protocol v%d)", initRes.AgentInfo.Name, initRes.AgentInfo.Version, initRes.ProtocolVersion)
+	}
+	return nil
+}
+
+func (c *Client) terminateLocked() {
+	c.connected = false
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+}
+
+// Close terminates the underlying ACP process and fails any pending requests.
+func (c *Client) Close() error {
+	c.connMu.Lock()
+	c.closing = true
+	doneCh := c.doneCh
+	cmd := c.cmd
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	c.connected = false
+	c.connMu.Unlock()
+
+	if cmd != nil && cmd.Process != nil && doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			_ = cmd.Process.Kill()
+			<-doneCh
+		}
+	}
+	return nil
+}
+
+// Status returns connection status, server info, and cached model catalog snapshot.
+func (c *Client) Status() (bool, AgentInfo, ModelCatalog) {
+	c.connMu.Lock()
+	alive := c.isAliveLocked()
+	c.connMu.Unlock()
+
+	c.stateMu.RLock()
+	info := c.agentInfo
+	cat := c.cloneCatalogLocked()
+	c.stateMu.RUnlock()
+	return alive, info, cat
+}
+
+func (c *Client) cloneCatalogLocked() ModelCatalog {
+	out := ModelCatalog{
+		DefaultModelID: c.catalog.DefaultModelID,
+		BaseModels:     map[string]bool{},
+		ThoughtLevels:  map[string]bool{},
+	}
+	if c.catalog.Tier != nil {
+		tierCopy := *c.catalog.Tier
+		out.Tier = &tierCopy
+	}
+	if len(c.catalog.AvailableModels) > 0 {
+		out.AvailableModels = make([]ModelInfo, len(c.catalog.AvailableModels))
+		copy(out.AvailableModels, c.catalog.AvailableModels)
+	}
+	if len(c.catalog.BaseModelList) > 0 {
+		out.BaseModelList = make([]ConfigOptionEntry, len(c.catalog.BaseModelList))
+		copy(out.BaseModelList, c.catalog.BaseModelList)
+	}
+	if len(c.catalog.ThoughtLevelList) > 0 {
+		out.ThoughtLevelList = make([]ConfigOptionEntry, len(c.catalog.ThoughtLevelList))
+		copy(out.ThoughtLevelList, c.catalog.ThoughtLevelList)
+	}
+	for k, v := range c.catalog.BaseModels {
+		out.BaseModels[k] = v
+	}
+	for k, v := range c.catalog.ThoughtLevels {
+		out.ThoughtLevels[k] = v
+	}
+	return out
+}
+
+// ListModels returns available models from cache, probing a transient ACP session if empty.
+func (c *Client) ListModels(ctx context.Context) (ModelCatalog, error) {
+	if err := c.EnsureConnected(ctx); err != nil {
+		return ModelCatalog{}, err
+	}
+	c.stateMu.RLock()
+	hasModels := len(c.catalog.AvailableModels) > 0
+	cat := c.cloneCatalogLocked()
+	c.stateMu.RUnlock()
+	if hasModels {
+		return cat, nil
+	}
+
+	res, err := c.NewSession(ctx, defaultWorkspaceForProbe, "", "gateway")
+	if err != nil {
+		return ModelCatalog{}, err
+	}
+	// Close transient probe session cleanly on a detached short timeout.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.CloseSession(closeCtx, res.SessionID)
+
+	c.stateMu.RLock()
+	cat = c.cloneCatalogLocked()
+	c.stateMu.RUnlock()
+	return cat, nil
+}
+
+// SetSessionPolicy records whether a session runs in `gateway` or `agent` mode for permission callbacks.
+func (c *Client) SetSessionPolicy(sessionID, mode string) {
+	c.policyMu.Lock()
+	c.sessionModes[sessionID] = mode
+	c.policyMu.Unlock()
+}
+
+func (c *Client) deleteSessionPolicy(sessionID string) {
+	c.policyMu.Lock()
+	delete(c.sessionModes, sessionID)
+	c.policyMu.Unlock()
+}
+
+func (c *Client) getSessionPolicy(sessionID string) string {
+	c.policyMu.RLock()
+	mode := c.sessionModes[sessionID]
+	c.policyMu.RUnlock()
+	if mode == "" {
+		return "gateway"
+	}
+	return mode
+}
+
+// NewSession calls `session/new` and records its mode policy and model catalog.
+func (c *Client) NewSession(ctx context.Context, cwd, systemPrompt, mode string) (*SessionNewResult, error) {
+	if err := c.EnsureConnected(ctx); err != nil {
+		return nil, err
+	}
+	params := SessionNewParams{
+		Cwd:        cwd,
+		MCPServers: []interface{}{},
+	}
+	if strings.TrimSpace(systemPrompt) != "" {
+		params.Meta = &SessionMeta{
+			Antigravity: &AntigravityConfigMeta{
+				SystemPrompt: &SystemPromptMeta{
+					Append: systemPrompt,
+				},
+			},
+		}
+	}
+	var res SessionNewResult
+	if err := c.call(ctx, "session/new", params, &res); err != nil {
+		return nil, err
+	}
+	c.SetSessionPolicy(res.SessionID, mode)
+	c.stateMu.Lock()
+	c.catalog.UpdateFromSession(&res)
+	c.stateMu.Unlock()
+	return &res, nil
+}
+
+// ResumeSession calls `session/resume` to reactivate an existing persisted session.
+func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd, mode string) (*SessionNewResult, error) {
+	if err := c.EnsureConnected(ctx); err != nil {
+		return nil, err
+	}
+	params := SessionResumeParams{
+		SessionID:  sessionID,
+		Cwd:        cwd,
+		MCPServers: []interface{}{},
+	}
+	var res SessionNewResult
+	if err := c.call(ctx, "session/resume", params, &res); err != nil {
+		return nil, err
+	}
+	c.SetSessionPolicy(res.SessionID, mode)
+	c.stateMu.Lock()
+	c.catalog.UpdateFromSession(&res)
+	c.stateMu.Unlock()
+	return &res, nil
+}
+
+// CloseSession closes an open session on the ACP server.
+func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
+	c.deleteSessionPolicy(sessionID)
+	c.connMu.Lock()
+	alive := c.isAliveLocked()
+	c.connMu.Unlock()
+	if !alive {
+		return nil
+	}
+	var ignored interface{}
+	return c.call(ctx, "session/close", SessionIDParams{SessionID: sessionID}, &ignored)
+}
+
+// SetModel calls `session/set_model`.
+func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error {
+	var ignored interface{}
+	return c.call(ctx, "session/set_model", SetModelParams{
+		SessionID: sessionID,
+		ModelID:   modelID,
+	}, &ignored)
+}
+
+// SetConfigOption calls `session/set_config_option`.
+func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) (*SetConfigOptionResult, error) {
+	var res SetConfigOptionResult
+	if err := c.call(ctx, "session/set_config_option", SetConfigOptionParams{
+		SessionID: sessionID,
+		ConfigID:  configID,
+		Value:     value,
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ApplyModelAndConfig applies ACP mode, model selection, and reasoning effort to an active session.
+func (c *Client) ApplyModelAndConfig(ctx context.Context, sessionID, requestedModel, reasoningEffort, mode string) error {
+	c.SetSessionPolicy(sessionID, mode)
+
+	targetACPMode := "default"
+	if mode == "agent" {
+		targetACPMode = "auto"
+	}
+	if _, err := c.SetConfigOption(ctx, sessionID, "mode", targetACPMode); err != nil && c.debug {
+		log.Printf("[acp] warning: failed to set mode=%s on %s: %v", targetACPMode, sessionID, err)
+	}
+
+	c.stateMu.RLock()
+	isBaseModel := c.catalog.BaseModels[requestedModel]
+	c.stateMu.RUnlock()
+
+	if requestedModel != "" {
+		if isBaseModel {
+			if _, err := c.SetConfigOption(ctx, sessionID, "model", requestedModel); err != nil {
+				return fmt.Errorf("set base model %q: %w", requestedModel, err)
+			}
+		} else {
+			if err := c.SetModel(ctx, sessionID, requestedModel); err != nil {
+				return fmt.Errorf("set model %q: %w", requestedModel, err)
+			}
+		}
+	}
+
+	if effort := strings.ToLower(strings.TrimSpace(reasoningEffort)); effort != "" {
+		if _, err := c.SetConfigOption(ctx, sessionID, "thought_level", effort); err != nil && c.debug {
+			log.Printf("[acp] warning: set thought_level=%s on %s: %v", effort, sessionID, err)
+		}
+	}
+	return nil
+}
+
+// PromptStream submits `session/prompt`, delivers incremental `session/update` notifications to onUpdate,
+// and cancels upstream generation if ctx is cancelled.
+func (c *Client) PromptStream(ctx context.Context, sessionID string, blocks []PromptBlock, onUpdate func(SessionUpdatePayload)) (*SessionPromptResult, error) {
+	if err := c.EnsureConnected(ctx); err != nil {
+		return nil, err
+	}
+
+	if onUpdate != nil {
+		c.updatesMu.Lock()
+		c.updates[sessionID] = onUpdate
+		c.updatesMu.Unlock()
+		defer func() {
+			c.updatesMu.Lock()
+			delete(c.updates, sessionID)
+			c.updatesMu.Unlock()
+		}()
+	}
+
+	reqID := strconv.FormatInt(atomic.AddInt64(&c.nextID, 1), 10)
+	respCh := make(chan RPCMessage, 1)
+	c.pendingMu.Lock()
+	c.pending[reqID] = respCh
+	c.pendingMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pending, reqID)
+		c.pendingMu.Unlock()
+	}()
+
+	req := RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(reqID),
+		Method:  "session/prompt",
+	}
+	rawParams, err := json.Marshal(SessionPromptParams{
+		SessionID: sessionID,
+		Prompt:    blocks,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.Params = rawParams
+
+	if err := c.sendMessage(req); err != nil {
+		return nil, err
+	}
+
+	select {
+	case msg, ok := <-respCh:
+		if !ok {
+			return nil, fmt.Errorf("acp connection closed during prompt (%s)", c.recentStderr())
+		}
+		if msg.Error != nil {
+			return nil, fmt.Errorf("acp session/prompt error (%d): %s", msg.Error.Code, msg.Error.Message)
+		}
+		var res SessionPromptResult
+		if len(msg.Result) > 0 {
+			if err := json.Unmarshal(msg.Result, &res); err != nil {
+				return nil, fmt.Errorf("decode session/prompt result: %w", err)
+			}
+		}
+		return &res, nil
+
+	case <-ctx.Done():
+		_ = c.notify("session/cancel", SessionIDParams{SessionID: sessionID})
+		select {
+		case <-respCh:
+		case <-time.After(3 * time.Second):
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) call(ctx context.Context, method string, params interface{}, out interface{}) error {
+	reqID := strconv.FormatInt(atomic.AddInt64(&c.nextID, 1), 10)
+	respCh := make(chan RPCMessage, 1)
+
+	c.pendingMu.Lock()
+	c.pending[reqID] = respCh
+	c.pendingMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pending, reqID)
+		c.pendingMu.Unlock()
+	}()
+
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+
+	if err := c.sendMessage(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(reqID),
+		Method:  method,
+		Params:  rawParams,
+	}); err != nil {
+		return err
+	}
+
+	select {
+	case msg, ok := <-respCh:
+		if !ok {
+			return fmt.Errorf("acp connection closed while waiting for %s (%s)", method, c.recentStderr())
+		}
+		if msg.Error != nil {
+			return fmt.Errorf("acp %s error (%d): %s", method, msg.Error.Code, msg.Error.Message)
+		}
+		if out != nil && len(msg.Result) > 0 {
+			if err := json.Unmarshal(msg.Result, out); err != nil {
+				return fmt.Errorf("decode %s result: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) notify(method string, params interface{}) error {
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+	return c.sendMessage(RPCMessage{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  rawParams,
+	})
+}
+
+func (c *Client) sendMessage(msg RPCMessage) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.stdin == nil {
+		return fmt.Errorf("acp stdin not available")
+	}
+	if c.debug && msg.Method != "" {
+		log.Printf("[acp ->] %s", string(data))
+	}
+	if _, err := c.stdin.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("write acp stdin: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) readLoop(stdout io.ReadCloser, cmd *exec.Cmd, doneCh chan struct{}) {
+	defer func() {
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		c.failAllPending()
+		c.connMu.Lock()
+		if c.doneCh == doneCh {
+			c.connected = false
+		}
+		c.connMu.Unlock()
+		close(doneCh)
+	}()
+
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			if c.debug {
+				log.Printf("[acp <-] %s", truncateForLog(trimmed, 600))
+			}
+			var msg RPCMessage
+			if uErr := json.Unmarshal(trimmed, &msg); uErr != nil {
+				if c.debug {
+					log.Printf("[acp] invalid json frame: %v", uErr)
+				}
+			} else {
+				c.dispatchMessage(msg)
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) && c.debug {
+				log.Printf("[acp] stdout read ended: %v", err)
+			}
+			return
+		}
+	}
+}
+
+func (c *Client) dispatchMessage(msg RPCMessage) {
+	hasID := len(bytes.TrimSpace(msg.ID)) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
+
+	// Server-to-client request (bidirectional, e.g., session/request_permission).
+	if msg.Method != "" && hasID {
+		go c.handleServerRequest(msg)
+		return
+	}
+
+	// Notification (e.g., session/update).
+	if msg.Method != "" {
+		if msg.Method == "session/update" {
+			var params SessionUpdateParams
+			if err := json.Unmarshal(msg.Params, &params); err == nil {
+				c.updatesMu.RLock()
+				cb := c.updates[params.SessionID]
+				c.updatesMu.RUnlock()
+				if cb != nil {
+					cb(params.Update)
+				}
+			}
+		}
+		return
+	}
+
+	// Response to a client request.
+	if hasID {
+		key := normalizeRPCID(msg.ID)
+		c.pendingMu.Lock()
+		ch := c.pending[key]
+		c.pendingMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+	}
+}
+
+func (c *Client) handleServerRequest(msg RPCMessage) {
+	if msg.Method == "session/request_permission" {
+		var params PermissionRequestParams
+		_ = json.Unmarshal(msg.Params, &params)
+		outcome := c.decidePermission(params)
+		resBytes, _ := json.Marshal(PermissionResponseResult{Outcome: outcome})
+		_ = c.sendMessage(RPCMessage{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  resBytes,
+		})
+		return
+	}
+
+	_ = c.sendMessage(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      msg.ID,
+		Error: &RPCError{
+			Code:    -32601,
+			Message: fmt.Sprintf("method %q not implemented by proxy", msg.Method),
+		},
+	})
+}
+
+func (c *Client) decidePermission(params PermissionRequestParams) PermissionOutcome {
+	mode := c.getSessionPolicy(params.SessionID)
+	if mode == "agent" {
+		for _, kind := range []string{"allow_once", "allow_always"} {
+			for _, opt := range params.Options {
+				if opt.Kind == kind || strings.Contains(strings.ToLower(opt.OptionID), kind) {
+					return PermissionOutcome{Outcome: "selected", OptionID: opt.OptionID}
+				}
+			}
+		}
+		if len(params.Options) > 0 {
+			return PermissionOutcome{Outcome: "selected", OptionID: params.Options[0].OptionID}
+		}
+		return PermissionOutcome{Outcome: "cancelled"}
+	}
+
+	// Gateway mode: strictly reject workspace/tool permissions.
+	for _, kind := range []string{"reject_once", "reject_always"} {
+		for _, opt := range params.Options {
+			if opt.Kind == kind || strings.Contains(strings.ToLower(opt.OptionID), kind) {
+				return PermissionOutcome{Outcome: "selected", OptionID: opt.OptionID}
+			}
+		}
+	}
+	for _, opt := range params.Options {
+		lower := strings.ToLower(opt.OptionID + " " + opt.Kind + " " + opt.Name)
+		if strings.Contains(lower, "reject") || strings.Contains(lower, "deny") || strings.Contains(lower, "cancel") {
+			return PermissionOutcome{Outcome: "selected", OptionID: opt.OptionID}
+		}
+	}
+	return PermissionOutcome{Outcome: "cancelled"}
+}
+
+func (c *Client) failAllPending() {
+	c.pendingMu.Lock()
+	for k, ch := range c.pending {
+		close(ch)
+		delete(c.pending, k)
+	}
+	c.pendingMu.Unlock()
+}
+
+func (c *Client) readStderr(stderr io.ReadCloser) {
+	defer stderr.Close()
+	reader := bufio.NewReaderSize(stderr, 16*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			c.stderrRingMu.Lock()
+			c.stderrRing = append(c.stderrRing, trimmed)
+			if len(c.stderrRing) > 12 {
+				c.stderrRing = c.stderrRing[len(c.stderrRing)-12:]
+			}
+			c.stderrRingMu.Unlock()
+			if c.debug {
+				log.Printf("[agy stderr] %s", trimmed)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) recentStderr() string {
+	c.stderrRingMu.Lock()
+	defer c.stderrRingMu.Unlock()
+	if len(c.stderrRing) == 0 {
+		return "no stderr"
+	}
+	return strings.Join(c.stderrRing, " | ")
+}
+
+func normalizeRPCID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	var s string
+	if err := json.Unmarshal([]byte(trimmed), &s); err == nil {
+		return s
+	}
+	return trimmed
+}
+
+func truncateForLog(b []byte, limit int) string {
+	if len(b) <= limit {
+		return string(b)
+	}
+	return string(b[:limit]) + "...(truncated)"
+}

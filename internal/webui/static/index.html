@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AGY ACP Proxy 控制台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo-badge">AGY</div>
+      <div>
+        <div class="brand-row">
+          <h1>AGY ACP → OpenAI 网关控制台</h1>
+          <span id="connBadge" class="badge badge-muted">连接中...</span>
+          <span id="tierBadge" class="badge badge-purple hidden"></span>
+        </div>
+        <div id="subInfo" class="sub-info">正在加载本地 agy 状态...</div>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <label class="refresh-control">
+        <span>自动刷新</span>
+        <select id="refreshInterval">
+          <option value="3000" selected>3 秒</option>
+          <option value="10000">10 秒</option>
+          <option value="30000">30 秒</option>
+          <option value="0">暂停</option>
+        </select>
+      </label>
+      <button id="btnRefresh" class="btn btn-secondary" type="button">立即刷新</button>
+      <button id="btnApiKey" class="btn btn-secondary" type="button">API Key</button>
+      <button id="btnLogout" class="btn btn-danger-outline" type="button">退出登录</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist">
+    <button class="tab active" data-tab="overview" type="button">总览与 Token 统计</button>
+    <button class="tab" data-tab="sessions" type="button">会话列表与消耗 <span id="tabSessCount" class="pill">0</span></button>
+    <button class="tab" data-tab="models" type="button">模型列表 <span id="tabModelCount" class="pill">0</span></button>
+    <button class="tab" data-tab="config" type="button">统一配置管理</button>
+  </nav>
+
+  <main class="container">
+    <div id="bannerAlert" class="alert hidden"></div>
+
+    <!-- Tab 1: Overview -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">总 Token 消耗</div>
+          <div id="kpiTotalTokens" class="kpi-value">0</div>
+          <div id="kpiTotalSub" class="kpi-sub">输入 0 · 输出 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存命中 Token</div>
+          <div id="kpiCachedTokens" class="kpi-value accent-emerald">0</div>
+          <div id="kpiCachedSub" class="kpi-sub">Prompt 缓存率 0.0%</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">净输入 / 思考推理 Token</div>
+          <div id="kpiUncachedTokens" class="kpi-value accent-sky">0</div>
+          <div id="kpiReasoningSub" class="kpi-sub">思考推理 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">同会话复用命中率</div>
+          <div id="kpiSessionHitRate" class="kpi-value accent-indigo">0.0%</div>
+          <div id="kpiSessionHitSub" class="kpi-sub">HIT 0 · RESUMED 0 · MISS 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">会话池状态</div>
+          <div id="kpiSessionsPool" class="kpi-value">0 / 0</div>
+          <div id="kpiSessionsSub" class="kpi-sub">热会话 / 持久化可恢复</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">模型与默认模式</div>
+          <div id="kpiModelOverview" class="kpi-value">0</div>
+          <div id="kpiModeSub" class="kpi-sub">模式: gateway</div>
+        </div>
+      </div>
+
+      <div id="quotaPanel" class="panel">
+        <div class="panel-header">
+          <div class="quota-header-left">
+            <h2>AGY 账号额度</h2>
+            <div id="quotaAccountMeta" class="quota-meta"></div>
+          </div>
+          <div class="panel-actions">
+            <span id="quotaUpdatedAt" class="muted">等待加载额度...</span>
+            <button id="btnRefreshQuota" class="btn btn-secondary btn-sm" type="button">刷新额度</button>
+          </div>
+        </div>
+        <div id="quotaAlert" class="alert hidden"></div>
+        <div id="quotaCreditsRow" class="chips-bar hidden"></div>
+        <div id="quotaList" class="quota-stack"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Token 消耗构成比例</h2>
+          <span id="tokenBreakdownTotal" class="muted">总计 0</span>
+        </div>
+        <div class="stacked-bar" id="tokenStackedBar">
+          <div class="bar-seg seg-cached" style="width:0%"></div>
+          <div class="bar-seg seg-uncached" style="width:0%"></div>
+          <div class="bar-seg seg-output" style="width:0%"></div>
+          <div class="bar-seg seg-reasoning" style="width:0%"></div>
+        </div>
+        <div class="legend-row">
+          <span><i class="dot seg-cached"></i>缓存读取输入: <strong id="legCached">0</strong></span>
+          <span><i class="dot seg-uncached"></i>未缓存净输入: <strong id="legUncached">0</strong></span>
+          <span><i class="dot seg-output"></i>纯输出文本: <strong id="legOutput">0</strong></span>
+          <span><i class="dot seg-reasoning"></i>思考推理 (Reasoning): <strong id="legReasoning">0</strong></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>各模型 Token 消耗统计</h2>
+          <div class="panel-actions">
+            <button id="btnResetStatsOverview" class="btn btn-danger-outline btn-sm" type="button">重置统计指标</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模型 ID</th>
+                <th class="num">请求数</th>
+                <th class="num">会话复用 (HIT+RESUMED)</th>
+                <th class="num">输入 Token</th>
+                <th class="num">缓存命中 Token</th>
+                <th class="num">输出 / 思考 Token</th>
+                <th class="num">总 Token</th>
+                <th class="num">平均耗时</th>
+              </tr>
+            </thead>
+            <tbody id="modelStatsBody">
+              <tr><td colspan="8" class="empty">暂无调用数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>最近请求明细</h2>
+          <span class="muted">保留最近成功/失败请求记录</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>会话 ID</th>
+                <th>模型</th>
+                <th>模式</th>
+                <th>缓存状态</th>
+                <th class="num">前缀匹配</th>
+                <th>格式</th>
+                <th class="num">Token (缓存 / 总计)</th>
+                <th class="num">耗时</th>
+                <th>结果</th>
+              </tr>
+            </thead>
+            <tbody id="recentTurnsBody">
+              <tr><td colspan="10" class="empty">暂无请求记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Sessions -->
+    <section id="tab-sessions" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>追踪会话列表与单会话 Token 消耗</h2>
+          <div class="panel-actions">
+            <input id="sessionSearch" class="input input-sm" type="search" placeholder="搜索 Session ID / 模型 / Key...">
+            <button id="btnResetStats" class="btn btn-secondary btn-sm" type="button">重置统计</button>
+            <button id="btnClearSessions" class="btn btn-danger btn-sm" type="button">清空全部会话</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>Session ID / 显式键</th>
+                <th>模型 &amp; 模式</th>
+                <th class="num">轮次 / 消息 / 命中</th>
+                <th class="num">总 Token</th>
+                <th class="num">输入 (缓存读取)</th>
+                <th class="num">输出 (思考)</th>
+                <th class="num">平均耗时</th>
+                <th>最后活跃</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="sessionsBody">
+              <tr><td colspan="10" class="empty">暂无会话记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Models -->
+    <section id="tab-models" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>客户端接入示例</h2>
+          <span class="muted">兼容 OpenAI SDK / Cursor / Roo Code / Chatbox</span>
+        </div>
+        <div class="snippet-grid">
+          <div class="snippet-box">
+            <div class="snippet-title">
+              <span>API Base URL</span>
+              <button class="btn btn-secondary btn-xs" data-copy-target="apiBaseUrlText" type="button">复制</button>
+            </div>
+            <pre id="apiBaseUrlText">http://127.0.0.1:8080/v1</pre>
+          </div>
+          <div class="snippet-box">
+            <div class="snippet-title">
+              <span>Python OpenAI SDK 示例</span>
+              <button class="btn btn-secondary btn-xs" data-copy-target="pythonSnippet" type="button">复制</button>
+            </div>
+            <pre id="pythonSnippet"></pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>本地 AGY 模型列表与别名映射</h2>
+          <div class="panel-actions">
+            <input id="modelSearch" class="input input-sm" type="search" placeholder="搜索模型 ID 或名称...">
+            <select id="modelTypeFilter" class="input input-sm">
+              <option value="all">全部类型</option>
+              <option value="available">标准模型</option>
+              <option value="base">基础模型组</option>
+              <option value="alias">配置别名</option>
+            </select>
+          </div>
+        </div>
+        <div id="thoughtLevelsBar" class="chips-bar"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模型 ID (请求时填写)</th>
+                <th>显示名称 / 映射目标</th>
+                <th>类型</th>
+                <th class="num">请求数</th>
+                <th class="num">累计消耗 Token</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="modelsBody">
+              <tr><td colspan="6" class="empty">正在获取模型列表...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Unified Config -->
+    <section id="tab-config" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>统一配置文件管理 (<code id="cfgPathLabel">./config.json</code>)</h2>
+            <p class="muted">包含所有可配置项；除 <code>listen_addr</code> / <code>agy_bin</code> / <code>agy_extra_args</code> 外，保存后即时热生效。</p>
+          </div>
+          <div class="panel-actions">
+            <button id="btnReloadConfig" class="btn btn-secondary" type="button">重新加载</button>
+            <button id="btnSaveConfig" class="btn btn-primary" type="button">保存并应用</button>
+          </div>
+        </div>
+
+        <form id="configForm" class="config-grid">
+          <div class="cfg-group">
+            <h3>服务与安全</h3>
+            <label>监听地址 (<code>listen_addr</code> *重启生效)
+              <input id="cfg_listen_addr" class="input" type="text">
+            </label>
+            <label>API Key (<code>api_key</code> 留空则不鉴权)
+              <input id="cfg_api_key" class="input" type="text" placeholder="可选 Bearer Token">
+            </label>
+            <label>CORS 允许源 (<code>cors_allow_origin</code>)
+              <input id="cfg_cors_allow_origin" class="input" type="text">
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg_webui_enabled" type="checkbox">
+              <span>启用 WebUI 控制台 (<code>webui_enabled</code> *重启生效)</span>
+            </label>
+            <label>WebUI 路径 (<code>webui_base_path</code> *重启生效)
+              <input id="cfg_webui_base_path" class="input" type="text">
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg_webui_require_api_key" type="checkbox">
+              <span>WebUI 访问需要 API Key 鉴权 (<code>webui_require_api_key</code>)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg_debug" type="checkbox">
+              <span>开启调试日志 (<code>debug</code>)</span>
+            </label>
+          </div>
+
+          <div class="cfg-group">
+            <h3>本地 AGY 与协议转换</h3>
+            <label>本地 agy 路径 (<code>agy_bin</code> 留空自动探测 *重启生效)
+              <input id="cfg_agy_bin" class="input" type="text" placeholder="留空自动探测 PATH / ~/.local/bin/agy">
+            </label>
+            <label>agy 额外启动参数 (<code>agy_extra_args</code> 每行一个 *重启生效)
+              <textarea id="cfg_agy_extra_args" class="input textarea-sm" rows="2" placeholder="可选，每行一个参数"></textarea>
+            </label>
+            <label>默认运行模式 (<code>default_mode</code>)
+              <select id="cfg_default_mode" class="input">
+                <option value="gateway">gateway (纯大模型 API 网关)</option>
+                <option value="agent">agent (启用本地工具读写与命令)</option>
+              </select>
+            </label>
+            <label>思考流输出格式 (<code>thinking_format</code>)
+              <select id="cfg_thinking_format" class="input">
+                <option value="reasoning_content">reasoning_content (OpenAI/DeepSeek 标准字段)</option>
+                <option value="think_tags">think_tags (&lt;think&gt; 内嵌正文)</option>
+                <option value="none">none (隐藏思考文本)</option>
+              </select>
+            </label>
+            <label>默认模型 (<code>default_model</code> 留空用 agy 默认)
+              <input id="cfg_default_model" class="input" type="text">
+            </label>
+            <label class="checkbox-row">
+              <input id="cfg_stream_include_usage" type="checkbox">
+              <span>流式响应默认附带 Usage 统计块 (<code>stream_include_usage_by_default</code>)</span>
+            </label>
+            <div class="two-col">
+              <label>单轮分片字节阈值 (<code>prompt_chunk_max_bytes</code>, 0 为关闭)
+                <input id="cfg_prompt_chunk_max_bytes" class="input" type="number" min="0" step="1024">
+              </label>
+              <label>SSE 心跳间隔秒数 (<code>sse_heartbeat_seconds</code>, 0 为关闭)
+                <input id="cfg_sse_heartbeat_seconds" class="input" type="number" min="0">
+              </label>
+            </div>
+            <label>额度查询缓存秒数 (<code>quota_cache_ttl_seconds</code>, 最小 5)
+              <input id="cfg_quota_cache_ttl_seconds" class="input" type="number" min="5">
+            </label>
+          </div>
+
+          <div class="cfg-group">
+            <h3>会话缓存与持久化</h3>
+            <label>Agent 模式工作区 (<code>workspace_dir</code>)
+              <input id="cfg_workspace_dir" class="input" type="text" placeholder="留空则使用当前启动目录">
+            </label>
+            <label>Gateway 隔离工作区 (<code>gateway_workspace_dir</code>)
+              <input id="cfg_gateway_workspace_dir" class="input" type="text">
+            </label>
+            <label>会话缓存文件路径 (<code>session_store_path</code> *重启生效)
+              <input id="cfg_session_store_path" class="input" type="text">
+            </label>
+            <div class="two-col">
+              <label>最大热会话数 (<code>max_open_sessions</code>)
+                <input id="cfg_max_open_sessions" class="input" type="number" min="1">
+              </label>
+              <label>空闲关闭秒数 (<code>idle_close_ttl_seconds</code>)
+                <input id="cfg_idle_close_ttl_seconds" class="input" type="number" min="1">
+              </label>
+            </div>
+            <div class="two-col">
+              <label>持久化保留秒数 (<code>session_persist_ttl_seconds</code>)
+                <input id="cfg_session_persist_ttl_seconds" class="input" type="number" min="1">
+              </label>
+              <label>巡检间隔秒数 (<code>janitor_interval_seconds</code>)
+                <input id="cfg_janitor_interval_seconds" class="input" type="number" min="1">
+              </label>
+            </div>
+            <div class="two-col">
+              <label>请求明细保留条数 (<code>recent_requests_limit</code>)
+                <input id="cfg_recent_requests_limit" class="input" type="number" min="1">
+              </label>
+              <label>请求超时秒数 (<code>request_timeout_seconds</code>)
+                <input id="cfg_request_timeout_seconds" class="input" type="number" min="1">
+              </label>
+            </div>
+          </div>
+
+          <div class="cfg-group">
+            <h3>模型别名映射 (<code>model_aliases</code> JSON)</h3>
+            <label>将客户端常见模型名映射到本地 agy 模型 ID
+              <textarea id="cfg_model_aliases" class="input code-area" rows="10" spellcheck="false"></textarea>
+            </label>
+            <h3>完整 JSON 预览</h3>
+            <pre id="cfgJsonPreview" class="code-preview"></pre>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- API Key Modal -->
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>输入管理鉴权 API Key</h3>
+      <p class="muted">当前服务配置了 <code>api_key</code>，请输入对应的 Bearer Key 以访问管理与统计接口（仅保存在当前浏览器 localStorage）。</p>
+      <input id="modalApiKeyInput" class="input" type="password" placeholder="输入 api_key（留空则清除）">
+      <div class="modal-actions">
+        <button id="btnModalCancel" class="btn btn-secondary" type="button">取消</button>
+        <button id="btnModalSave" class="btn btn-primary" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

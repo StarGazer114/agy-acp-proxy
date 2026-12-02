@@ -1,0 +1,1190 @@
+package server
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"agy_acp/internal/acp"
+	"agy_acp/internal/bridge"
+	"agy_acp/internal/config"
+	"agy_acp/internal/openai"
+	"agy_acp/internal/quota"
+	"agy_acp/internal/session"
+	"agy_acp/internal/webui"
+)
+
+// Server exposes OpenAI-compatible HTTP endpoints, telemetry APIs, and an embedded WebUI
+// backed by a local `agy acp` process.
+type Server struct {
+	cfgMu        sync.RWMutex
+	cfg          config.Config
+	agyBin       string
+	acpClient    *acp.Client
+	sessionMgr   *session.Manager
+	quotaFetcher *quota.Fetcher
+	startedAt    time.Time
+	uiHandler    http.Handler
+	mux          *http.ServeMux
+}
+
+// New constructs a configured HTTP Server ready to bind and serve.
+func New(cfg config.Config, agyBin string, acpClient *acp.Client, sessionMgr *session.Manager) *Server {
+	cfg.Normalize()
+	s := &Server{
+		cfg:        cfg,
+		agyBin:     agyBin,
+		acpClient:  acpClient,
+		sessionMgr: sessionMgr,
+		startedAt:  time.Now().UTC(),
+		mux:        http.NewServeMux(),
+	}
+	s.quotaFetcher = quota.NewFetcher(quota.DefaultEndpoint, quota.DefaultTokenPath(), func(ctx context.Context) error {
+		_, err := s.acpClient.ListModels(ctx)
+		return err
+	})
+	if cfg.WebUIEnabled {
+		s.uiHandler = webui.NewHandler(cfg.WebUIBasePath)
+	}
+	s.routes()
+	return s
+}
+
+// SetQuotaFetcher overrides the quota fetcher implementation (primarily for tests).
+func (s *Server) SetQuotaFetcher(f *quota.Fetcher) {
+	s.quotaFetcher = f
+}
+
+func (s *Server) getConfig() config.Config {
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	if cfg.ModelAliases != nil {
+		aliasesCopy := make(map[string]string, len(cfg.ModelAliases))
+		for k, v := range cfg.ModelAliases {
+			aliasesCopy[k] = v
+		}
+		cfg.ModelAliases = aliasesCopy
+	}
+	if cfg.AgyExtraArgs != nil {
+		argsCopy := make([]string, len(cfg.AgyExtraArgs))
+		copy(argsCopy, cfg.AgyExtraArgs)
+		cfg.AgyExtraArgs = argsCopy
+	}
+	s.cfgMu.RUnlock()
+	return cfg
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("/healthz", s.handleHealthz)
+	s.mux.HandleFunc("/v1/models", s.handleModels)
+	s.mux.HandleFunc("/models", s.handleModels)
+	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	s.mux.HandleFunc("/chat/completions", s.handleChatCompletions)
+	s.mux.HandleFunc("/v1/sessions", s.handleSessions)
+	s.mux.HandleFunc("/sessions", s.handleSessions)
+
+	s.mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("/api/dashboard", s.handleDashboard)
+	s.mux.HandleFunc("/api/quota", s.handleQuota)
+	s.mux.HandleFunc("/api/sessions/close", s.handleSessionClose)
+	s.mux.HandleFunc("/api/stats/reset", s.handleStatsReset)
+	s.mux.HandleFunc("/api/config", s.handleConfig)
+
+	if s.cfg.WebUIEnabled && s.uiHandler != nil {
+		s.mux.HandleFunc(s.cfg.WebUIBasePath+"/login", s.handleUILogin)
+		s.mux.Handle(s.cfg.WebUIBasePath, s.uiHandler)
+		s.mux.Handle(s.cfg.WebUIBasePath+"/", s.uiHandler)
+	}
+	s.mux.HandleFunc("/", s.handleRoot)
+}
+
+const authCookieName = "agy_acp_auth"
+
+// Handler returns the root HTTP handler wrapped with CORS, panic recovery, and optional Bearer/Cookie auth.
+func (s *Server) Handler() http.Handler {
+	return s.withMiddleware(s.mux)
+}
+
+func (s *Server) withMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[http] panic recovered on %s %s: %v", r.Method, r.URL.Path, rec)
+				writeOpenAIError(w, http.StatusInternalServerError, "internal server error", "server_error", "internal_error")
+			}
+		}()
+
+		cfg := s.getConfig()
+		w.Header().Set("Access-Control-Allow-Origin", cfg.CORSAllowOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Session-Id, X-AGY-Mode, X-AGY-Cwd, X-AGY-Thinking-Format")
+		w.Header().Set("Access-Control-Expose-Headers", "X-AGY-Session-Id, X-AGY-Cache-Status, X-AGY-Cached-Messages, X-AGY-Mode, X-AGY-Prompt-Chunks")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		if cfg.APIKey != "" && !isAlwaysPublicAuthEndpoint(r.URL.Path, cfg) {
+			if !checkRequestAuth(r, cfg.APIKey) {
+				if handleUnauthorizedRequest(w, r, cfg) {
+					return
+				}
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAlwaysPublicAuthEndpoint(path string, cfg config.Config) bool {
+	if path == "/api/auth/login" || path == "/api/auth/logout" {
+		return true
+	}
+	if cfg.WebUIEnabled && path == cfg.WebUIBasePath+"/login" {
+		return true
+	}
+	return false
+}
+
+func handleUnauthorizedRequest(w http.ResponseWriter, r *http.Request, cfg config.Config) bool {
+	path := r.URL.Path
+	if path == "/healthz" {
+		if r.Method != http.MethodGet {
+			writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+			return true
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":        "ok",
+			"auth_required": true,
+		})
+		return true
+	}
+
+	if cfg.WebUIEnabled && r.Method == http.MethodGet && isWebUIEntryPath(path, cfg.WebUIBasePath) {
+		queryKey := strings.TrimSpace(r.URL.Query().Get("api_key"))
+		if queryKey == "" {
+			queryKey = strings.TrimSpace(r.URL.Query().Get("key"))
+		}
+		if queryKey != "" && constantTimeMatch(queryKey, cfg.APIKey) {
+			setAuthCookie(w, r, cfg.APIKey)
+			http.Redirect(w, r, cfg.WebUIBasePath+"/", http.StatusFound)
+			return true
+		}
+	}
+
+	if cfg.WebUIEnabled && !cfg.WebUIRequireAPIKey {
+		if path == "/" || path == cfg.WebUIBasePath || strings.HasPrefix(path, cfg.WebUIBasePath+"/") {
+			return false
+		}
+	}
+
+	if cfg.WebUIEnabled && cfg.WebUIRequireAPIKey && r.Method == http.MethodGet && isWebUIEntryPath(path, cfg.WebUIBasePath) {
+		http.Redirect(w, r, cfg.WebUIBasePath+"/login", http.StatusFound)
+		return true
+	}
+
+	writeOpenAIError(w, http.StatusUnauthorized, "invalid or missing API key", "authentication_error", "invalid_api_key")
+	return true
+}
+
+func isWebUIEntryPath(path, basePath string) bool {
+	return path == "/" || path == basePath || path == basePath+"/" || path == basePath+"/index.html"
+}
+
+func computeAuthCookieValue(apiKey string) string {
+	mac := hmac.New(sha256.New, []byte(apiKey))
+	mac.Write([]byte("agy-acp-webui-session-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func constantTimeMatch(candidate, expected string) bool {
+	if expected == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
+}
+
+func checkRequestAuth(r *http.Request, expected string) bool {
+	if expected == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(auth, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if constantTimeMatch(tok, expected) {
+			return true
+		}
+	}
+	if xKey := strings.TrimSpace(r.Header.Get("X-API-Key")); xKey != "" {
+		if constantTimeMatch(xKey, expected) {
+			return true
+		}
+	}
+	if cookie, err := r.Cookie(authCookieName); err == nil && cookie.Value != "" {
+		if constantTimeMatch(cookie.Value, computeAuthCookieValue(expected)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func setAuthCookie(w http.ResponseWriter, r *http.Request, apiKey string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    computeAuthCookieValue(apiKey),
+		Path:     "/",
+		MaxAge:   30 * 86400,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+	})
+}
+
+func clearAuthCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) handleUILogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	cfg := s.getConfig()
+	if cfg.APIKey == "" || !cfg.WebUIRequireAPIKey || checkRequestAuth(r, cfg.APIKey) {
+		http.Redirect(w, r, cfg.WebUIBasePath+"/", http.StatusFound)
+		return
+	}
+	webui.ServeLoginPage(w)
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	var body struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err), "invalid_request_error", "invalid_json")
+		return
+	}
+	cfg := s.getConfig()
+	if cfg.APIKey != "" {
+		if !constantTimeMatch(strings.TrimSpace(body.APIKey), cfg.APIKey) {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid API key", "authentication_error", "invalid_api_key")
+			return
+		}
+		setAuthCookie(w, r, cfg.APIKey)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	clearAuthCookie(w)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	cfg := s.getConfig()
+	if r.URL.Path == "/" {
+		if cfg.WebUIEnabled {
+			http.Redirect(w, r, cfg.WebUIBasePath+"/", http.StatusFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"service": "agy-acp-proxy",
+			"status":  "ok",
+		})
+		return
+	}
+	writeOpenAIError(w, http.StatusNotFound, fmt.Sprintf("unknown endpoint %s", r.URL.Path), "invalid_request_error", "not_found")
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	cfg := s.getConfig()
+	connected, info, catalog := s.acpClient.Status()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":          "ok",
+		"agy_bin":         s.agyBin,
+		"acp_connected":   connected,
+		"agent":           info,
+		"tier":            catalog.Tier,
+		"default_mode":    cfg.DefaultMode,
+		"thinking_format": cfg.ThinkingFormat,
+		"webui_enabled":   cfg.WebUIEnabled,
+		"webui_base_path": cfg.WebUIBasePath,
+		"config_path":     cfg.ConfigFilePath,
+		"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
+		"stats":           s.sessionMgr.Stats(),
+	})
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	cfg := s.getConfig()
+	connected, info, catalog := s.acpClient.Status()
+	var modelWarning string
+	if len(catalog.AvailableModels) == 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		freshCatalog, err := s.acpClient.ListModels(ctx)
+		cancel()
+		if err != nil {
+			modelWarning = err.Error()
+		} else {
+			catalog = freshCatalog
+			connected, info, _ = s.acpClient.Status()
+		}
+	}
+
+	availableModels := catalog.AvailableModels
+	if availableModels == nil {
+		availableModels = []acp.ModelInfo{}
+	}
+	baseModels := catalog.BaseModelList
+	if baseModels == nil {
+		baseModels = []acp.ConfigOptionEntry{}
+	}
+	thoughtLevels := catalog.ThoughtLevelList
+	if thoughtLevels == nil {
+		thoughtLevels = []acp.ConfigOptionEntry{}
+	}
+	defaultModel := cfg.DefaultModel
+	if defaultModel == "" {
+		defaultModel = catalog.DefaultModelID
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"health": map[string]interface{}{
+			"status":          "ok",
+			"agy_bin":         s.agyBin,
+			"acp_connected":   connected,
+			"agent":           info,
+			"tier":            catalog.Tier,
+			"default_mode":    cfg.DefaultMode,
+			"thinking_format": cfg.ThinkingFormat,
+			"config_path":     cfg.ConfigFilePath,
+			"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
+			"started_at":      s.startedAt,
+		},
+		"stats":           s.sessionMgr.Stats(),
+		"model_stats":     s.sessionMgr.ModelStats(),
+		"sessions":        s.sessionMgr.ListSessions(),
+		"recent_requests": s.sessionMgr.RecentTurns(),
+		"models": map[string]interface{}{
+			"default_model":    defaultModel,
+			"available_models": availableModels,
+			"base_models":      baseModels,
+			"thought_levels":   thoughtLevels,
+			"aliases":          cfg.ModelAliases,
+			"warning":          modelWarning,
+		},
+	})
+}
+
+func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	if s.quotaFetcher == nil {
+		writeJSON(w, http.StatusOK, quota.Snapshot{Available: false, Error: "quota fetcher not initialized", FetchedAt: time.Now().UTC()})
+		return
+	}
+	cfg := s.getConfig()
+	refreshRaw := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	force := refreshRaw == "1" || strings.EqualFold(refreshRaw, "true")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	snap := s.quotaFetcher.Fetch(ctx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, force)
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleSessionClose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	var body struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.SessionID) == "" {
+		writeOpenAIError(w, http.StatusBadRequest, "session_id is required", "invalid_request_error", "missing_session_id")
+		return
+	}
+	sid := strings.TrimSpace(body.SessionID)
+	if !s.sessionMgr.CloseOpenSession(r.Context(), sid) {
+		writeOpenAIError(w, http.StatusConflict, fmt.Sprintf("session %q not found or currently busy", sid), "invalid_request_error", "session_busy_or_missing")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"closed": sid,
+	})
+}
+
+func (s *Server) handleStatsReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	s.sessionMgr.ResetStats()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"reset": true,
+	})
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.getConfig()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"config_path": cfg.ConfigFilePath,
+			"config":      cfg,
+		})
+
+	case http.MethodPut:
+		cur := s.getConfig()
+		updated := cur
+		if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid config JSON: %v", err), "invalid_request_error", "invalid_json")
+			return
+		}
+		updated.ConfigFilePath = cur.ConfigFilePath
+		updated.Normalize()
+		if err := updated.Validate(); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_config")
+			return
+		}
+		if err := config.Save(updated.ConfigFilePath, updated); err != nil {
+			writeOpenAIError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save config: %v", err), "server_error", "save_config_failed")
+			return
+		}
+
+		s.cfgMu.Lock()
+		s.cfg = updated
+		s.cfgMu.Unlock()
+
+		if updated.APIKey != "" && updated.APIKey != cur.APIKey {
+			setAuthCookie(w, r, updated.APIKey)
+		} else if updated.APIKey == "" && cur.APIKey != "" {
+			clearAuthCookie(w)
+		}
+
+		s.sessionMgr.UpdateRuntimeConfig(
+			updated.MaxOpenSessions,
+			time.Duration(updated.IdleCloseTTLSeconds)*time.Second,
+			time.Duration(updated.SessionPersistTTLSeconds)*time.Second,
+			updated.RecentRequestsLimit,
+			updated.Debug,
+		)
+
+		restartRequired := updated.ListenAddr != cur.ListenAddr ||
+			updated.AgyBin != cur.AgyBin ||
+			!equalStringSlices(updated.AgyExtraArgs, cur.AgyExtraArgs) ||
+			updated.WebUIEnabled != cur.WebUIEnabled ||
+			updated.WebUIBasePath != cur.WebUIBasePath ||
+			updated.SessionStorePath != cur.SessionStorePath
+
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"saved":            true,
+			"config_path":      updated.ConfigFilePath,
+			"restart_required": restartRequired,
+			"config":           updated,
+		})
+
+	default:
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+	}
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	catalog, err := s.acpClient.ListModels(ctx)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to query local agy models: %v", err), "api_error", "upstream_error")
+		return
+	}
+
+	cfg := s.getConfig()
+	now := time.Now().Unix()
+	seen := map[string]bool{}
+	var models []openai.ModelObject
+
+	addModel := func(id, owner string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		models = append(models, openai.ModelObject{
+			ID:      id,
+			Object:  "model",
+			Created: now,
+			OwnedBy: owner,
+		})
+	}
+
+	for _, m := range catalog.AvailableModels {
+		addModel(m.ModelID, "antigravity")
+	}
+
+	var baseNames []string
+	for name := range catalog.BaseModels {
+		baseNames = append(baseNames, name)
+	}
+	sort.Strings(baseNames)
+	for _, name := range baseNames {
+		addModel(name, "antigravity")
+	}
+
+	var aliasNames []string
+	for alias := range cfg.ModelAliases {
+		aliasNames = append(aliasNames, alias)
+	}
+	sort.Strings(aliasNames)
+	for _, alias := range aliasNames {
+		addModel(alias, "antigravity-alias")
+	}
+
+	writeJSON(w, http.StatusOK, openai.ModelList{
+		Object: "list",
+		Data:   models,
+	})
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"stats":    s.sessionMgr.Stats(),
+			"sessions": s.sessionMgr.ListSessions(),
+		})
+	case http.MethodDelete:
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id != "" {
+			if !s.sessionMgr.DeleteSession(r.Context(), id) {
+				writeOpenAIError(w, http.StatusNotFound, fmt.Sprintf("session %q not found", id), "invalid_request_error", "session_not_found")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": id})
+			return
+		}
+		cleared := s.sessionMgr.ClearAll(r.Context())
+		writeJSON(w, http.StatusOK, map[string]interface{}{"cleared": cleared})
+	default:
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+	}
+}
+
+func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+
+	start := time.Now()
+	cfg := s.getConfig()
+
+	var req openai.ChatCompletionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err), "invalid_request_error", "invalid_json")
+		return
+	}
+	if len(req.Messages) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "messages must not be empty", "invalid_request_error", "missing_messages")
+		return
+	}
+
+	mode, resolvedModel := resolveModeAndModel(cfg, r, req.Model)
+	if !config.IsValidMode(mode) {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid mode %q: expected gateway or agent", mode), "invalid_request_error", "invalid_mode")
+		return
+	}
+
+	thinkingFormat := resolveThinkingFormat(cfg, r)
+	if !config.IsValidThinkingFormat(thinkingFormat) {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid thinking format %q", thinkingFormat), "invalid_request_error", "invalid_thinking_format")
+		return
+	}
+
+	cwd, err := cfg.ResolveWorkspace(mode, r.Header.Get("X-AGY-Cwd"))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_workspace")
+		return
+	}
+
+	fp, err := session.SplitAndFingerprint(mode, cwd, &req)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_messages")
+		return
+	}
+
+	explicitKey := resolveExplicitSessionKey(r, &req)
+
+	reqTimeout := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+	defer cancel()
+
+	turn, err := s.sessionMgr.AcquireAndRoute(ctx, fp, explicitKey, resolvedModel, req.ReasoningEffort)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to route agy session: %v", err), "api_error", "acp_route_error")
+		return
+	}
+
+	blocks, err := bridge.FormatMessagesToPromptBlocks(turn.DeltaMessages, turn.IsFullReplay)
+	if err != nil {
+		s.sessionMgr.AbortTurn(turn, false)
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("failed to encode messages: %v", err), "invalid_request_error", "invalid_content")
+		return
+	}
+
+	promptChunks := bridge.ChunkPromptBlocks(blocks, cfg.PromptChunkMaxBytes)
+
+	responseModel := strings.TrimSpace(req.Model)
+	if responseModel == "" {
+		responseModel = turn.ModelID
+	}
+
+	w.Header().Set("X-AGY-Session-Id", turn.Record.SessionID)
+	w.Header().Set("X-AGY-Cache-Status", turn.CacheStatus)
+	w.Header().Set("X-AGY-Cached-Messages", fmt.Sprintf("%d/%d", turn.MatchedCount, turn.TotalCount))
+	w.Header().Set("X-AGY-Mode", mode)
+	w.Header().Set("X-AGY-Prompt-Chunks", fmt.Sprintf("%d", len(promptChunks)))
+
+	if req.Stream {
+		s.executeStreaming(ctx, w, cfg, &req, turn, promptChunks, responseModel, thinkingFormat, start)
+		return
+	}
+	s.executeNonStreaming(ctx, w, turn, promptChunks, responseModel, thinkingFormat, start)
+}
+
+func (s *Server) ingestPrefixChunks(ctx context.Context, sessionID string, prefixChunks [][]acp.PromptBlock) error {
+	total := len(prefixChunks) + 1
+	for i, chunk := range prefixChunks {
+		if _, err := s.acpClient.PromptStream(ctx, sessionID, chunk, nil); err != nil {
+			return fmt.Errorf("ingest chunk %d/%d: %w", i+1, total, err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) executeStreaming(
+	ctx context.Context,
+	w http.ResponseWriter,
+	cfg config.Config,
+	req *openai.ChatCompletionRequest,
+	turn *session.RoutedTurn,
+	promptChunks [][]acp.PromptBlock,
+	responseModel string,
+	thinkingFormat string,
+	start time.Time,
+) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		s.sessionMgr.AbortTurn(turn, false)
+		writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by response writer", "server_error", "stream_unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	completionID := newCompletionID()
+	created := time.Now().Unix()
+
+	var (
+		sseMu     sync.Mutex
+		sseClosed bool
+		lastWrite = time.Now()
+	)
+
+	writeSSE := func(frame string) {
+		sseMu.Lock()
+		if !sseClosed {
+			_, _ = fmt.Fprint(w, frame)
+			flusher.Flush()
+			lastWrite = time.Now()
+		}
+		sseMu.Unlock()
+	}
+
+	var (
+		hbStopOnce sync.Once
+		hbStopCh   = make(chan struct{})
+		hbDoneCh   = make(chan struct{})
+	)
+	hbInterval := time.Duration(cfg.SSEHeartbeatSeconds) * time.Second
+	if hbInterval > 0 {
+		go func() {
+			defer close(hbDoneCh)
+			tickEvery := 250 * time.Millisecond
+			if hbInterval < tickEvery {
+				tickEvery = hbInterval
+			}
+			ticker := time.NewTicker(tickEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbStopCh:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					sseMu.Lock()
+					shouldPing := !sseClosed && time.Since(lastWrite) >= hbInterval
+					if shouldPing {
+						_, _ = fmt.Fprint(w, ": keepalive\n\n")
+						flusher.Flush()
+						lastWrite = time.Now()
+					}
+					sseMu.Unlock()
+				}
+			}
+		}()
+	} else {
+		close(hbDoneCh)
+	}
+
+	stopHeartbeat := func() {
+		hbStopOnce.Do(func() {
+			sseMu.Lock()
+			sseClosed = true
+			sseMu.Unlock()
+			close(hbStopCh)
+			<-hbDoneCh
+		})
+	}
+	defer stopHeartbeat()
+
+	emitChunk := func(choices []openai.ChunkChoice, usage *openai.Usage) {
+		chunk := openai.ChatCompletionChunk{
+			ID:      completionID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   responseModel,
+			Choices: choices,
+			Usage:   usage,
+		}
+		b, _ := json.Marshal(chunk)
+		writeSSE(fmt.Sprintf("data: %s\n\n", b))
+	}
+
+	emitDelta := func(delta openai.Delta, finishReason *string) {
+		emitChunk([]openai.ChunkChoice{{
+			Index:        0,
+			Delta:        delta,
+			FinishReason: finishReason,
+		}}, nil)
+	}
+
+	emitDelta(openai.Delta{Role: "assistant"}, nil)
+
+	if len(promptChunks) > 1 {
+		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
+			elapsed := time.Since(start)
+			s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, err)
+			errPayload, _ := json.Marshal(openai.ErrorResponse{
+				Error: openai.ErrorDetail{
+					Message: err.Error(),
+					Type:    "api_error",
+					Code:    "stream_error",
+				},
+			})
+			stopHeartbeat()
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
+			flusher.Flush()
+			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true err=%v (%s)",
+				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+			return
+		}
+	}
+
+	var contentBuf strings.Builder
+	var collectedToolCalls []openai.ToolCall
+	toolIndex := 0
+	thinkOpened := false
+	thinkClosed := false
+
+	closeThinkIfNeeded := func() {
+		if thinkingFormat == config.ThinkingThinkTags && thinkOpened && !thinkClosed {
+			tag := "\n</think>\n\n"
+			emitDelta(openai.Delta{Content: &tag}, nil)
+			thinkClosed = true
+		}
+	}
+
+	emitText := func(txt string) {
+		if txt == "" {
+			return
+		}
+		closeThinkIfNeeded()
+		contentBuf.WriteString(txt)
+		emitDelta(openai.Delta{Content: &txt}, nil)
+	}
+
+	emitToolCall := func(tc openai.ToolCall) {
+		closeThinkIfNeeded()
+		idx := toolIndex
+		toolIndex++
+		collectedToolCalls = append(collectedToolCalls, tc)
+
+		deltaTC := tc
+		deltaTC.Index = &idx
+		emitDelta(openai.Delta{ToolCalls: []openai.ToolCall{deltaTC}}, nil)
+	}
+
+	var toolParser *bridge.ToolStreamParser
+	if turn.Fingerprint.ToolsEnabled {
+		toolParser = bridge.NewToolStreamParser(emitText, emitToolCall)
+	}
+
+	finalBlocks := promptChunks[len(promptChunks)-1]
+	res, err := s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
+		switch u.SessionUpdate {
+		case "agent_thought_chunk":
+			txt := u.ExtractText()
+			if txt == "" {
+				return
+			}
+			switch thinkingFormat {
+			case config.ThinkingReasoningContent:
+				emitDelta(openai.Delta{ReasoningContent: &txt}, nil)
+			case config.ThinkingThinkTags:
+				if !thinkOpened {
+					open := "<think>\n"
+					emitDelta(openai.Delta{Content: &open}, nil)
+					thinkOpened = true
+				}
+				emitDelta(openai.Delta{Content: &txt}, nil)
+			}
+		case "agent_message_chunk":
+			txt := u.ExtractText()
+			if txt == "" {
+				return
+			}
+			if toolParser != nil {
+				toolParser.Feed(txt)
+			} else {
+				emitText(txt)
+			}
+		}
+	})
+
+	if err != nil {
+		elapsed := time.Since(start)
+		s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, err)
+		errPayload, _ := json.Marshal(openai.ErrorResponse{
+			Error: openai.ErrorDetail{
+				Message: err.Error(),
+				Type:    "api_error",
+				Code:    "stream_error",
+			},
+		})
+		stopHeartbeat()
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
+		flusher.Flush()
+		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true err=%v (%s)",
+			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+		return
+	}
+
+	if toolParser != nil {
+		toolParser.Flush()
+	}
+	closeThinkIfNeeded()
+
+	finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
+	emitDelta(openai.Delta{}, &finishReason)
+
+	elapsed := time.Since(start)
+	s.sessionMgr.CommitTurnWithUsage(turn, contentBuf.String(), collectedToolCalls, res.Usage, true, finishReason, elapsed)
+
+	includeUsage := cfg.StreamIncludeUsageByDefault
+	if req.StreamOptions != nil {
+		includeUsage = req.StreamOptions.IncludeUsage
+	}
+	usage := mapUsage(res.Usage)
+	if usage != nil && includeUsage {
+		emitChunk([]openai.ChunkChoice{}, usage)
+	}
+
+	stopHeartbeat()
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
+
+	log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true latency=%s",
+		turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
+}
+
+func (s *Server) executeNonStreaming(
+	ctx context.Context,
+	w http.ResponseWriter,
+	turn *session.RoutedTurn,
+	promptChunks [][]acp.PromptBlock,
+	responseModel string,
+	thinkingFormat string,
+	start time.Time,
+) {
+	if len(promptChunks) > 1 {
+		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
+			elapsed := time.Since(start)
+			s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, err)
+			writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", err), "api_error", "upstream_error")
+			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
+				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+			return
+		}
+	}
+
+	var thoughtBuf strings.Builder
+	var contentBuf strings.Builder
+	var collectedToolCalls []openai.ToolCall
+
+	var toolParser *bridge.ToolStreamParser
+	if turn.Fingerprint.ToolsEnabled {
+		toolParser = bridge.NewToolStreamParser(
+			func(txt string) { contentBuf.WriteString(txt) },
+			func(tc openai.ToolCall) { collectedToolCalls = append(collectedToolCalls, tc) },
+		)
+	}
+
+	finalBlocks := promptChunks[len(promptChunks)-1]
+	res, err := s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
+		switch u.SessionUpdate {
+		case "agent_thought_chunk":
+			if txt := u.ExtractText(); txt != "" {
+				thoughtBuf.WriteString(txt)
+			}
+		case "agent_message_chunk":
+			txt := u.ExtractText()
+			if txt == "" {
+				return
+			}
+			if toolParser != nil {
+				toolParser.Feed(txt)
+			} else {
+				contentBuf.WriteString(txt)
+			}
+		}
+	})
+
+	if err != nil {
+		elapsed := time.Since(start)
+		s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, err)
+		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", err), "api_error", "upstream_error")
+		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
+			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+		return
+	}
+
+	if toolParser != nil {
+		toolParser.Flush()
+	}
+
+	rawAnswer := contentBuf.String()
+	finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
+	elapsed := time.Since(start)
+	s.sessionMgr.CommitTurnWithUsage(turn, rawAnswer, collectedToolCalls, res.Usage, false, finishReason, elapsed)
+
+	msg := openai.ResponseMessage{
+		Role:      "assistant",
+		ToolCalls: collectedToolCalls,
+	}
+
+	finalText := rawAnswer
+	if thinkingFormat == config.ThinkingThinkTags && thoughtBuf.Len() > 0 {
+		if finalText != "" {
+			finalText = "<think>\n" + thoughtBuf.String() + "\n</think>\n\n" + finalText
+		} else {
+			finalText = "<think>\n" + thoughtBuf.String() + "\n</think>"
+		}
+	} else if thinkingFormat == config.ThinkingReasoningContent && thoughtBuf.Len() > 0 {
+		msg.ReasoningContent = thoughtBuf.String()
+	}
+
+	if finalText != "" || len(collectedToolCalls) == 0 {
+		msg.Content = &finalText
+	}
+
+	resp := openai.ChatCompletionResponse{
+		ID:      newCompletionID(),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   responseModel,
+		Choices: []openai.Choice{{
+			Index:        0,
+			Message:      msg,
+			FinishReason: finishReason,
+		}},
+		Usage: mapUsage(res.Usage),
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+	log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false latency=%s",
+		turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
+}
+
+func resolveModeAndModel(cfg config.Config, r *http.Request, requestedModel string) (mode, modelID string) {
+	mode = cfg.DefaultMode
+	trimmed := strings.TrimSpace(requestedModel)
+
+	if strings.HasSuffix(trimmed, ":agent") {
+		mode = config.ModeAgent
+		trimmed = strings.TrimSuffix(trimmed, ":agent")
+	} else if strings.HasSuffix(trimmed, ":gateway") {
+		mode = config.ModeGateway
+		trimmed = strings.TrimSuffix(trimmed, ":gateway")
+	}
+
+	if hdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-AGY-Mode"))); hdr != "" {
+		mode = hdr
+	}
+
+	if trimmed != "" {
+		if aliased, ok := cfg.ModelAliases[trimmed]; ok && aliased != "" {
+			trimmed = aliased
+		}
+	} else {
+		trimmed = cfg.DefaultModel
+	}
+	return mode, trimmed
+}
+
+func resolveThinkingFormat(cfg config.Config, r *http.Request) string {
+	if hdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-AGY-Thinking-Format"))); hdr != "" {
+		return hdr
+	}
+	return cfg.ThinkingFormat
+}
+
+func resolveExplicitSessionKey(r *http.Request, req *openai.ChatCompletionRequest) string {
+	if k := strings.TrimSpace(r.Header.Get("X-Session-Id")); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(req.PromptCacheKey); k != "" {
+		return k
+	}
+	if req.Metadata != nil {
+		if k := strings.TrimSpace(req.Metadata["session_id"]); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+func mapFinishReason(acpStop string, hasToolCalls bool) string {
+	if hasToolCalls {
+		return "tool_calls"
+	}
+	if strings.EqualFold(acpStop, "max_tokens") {
+		return "length"
+	}
+	return "stop"
+}
+
+func mapUsage(u *acp.ACPUsage) *openai.Usage {
+	if u == nil {
+		return nil
+	}
+	tk := session.TokensFromACPUsage(u)
+	out := &openai.Usage{
+		PromptTokens:     int(tk.PromptTokens),
+		CompletionTokens: int(tk.CompletionTokens),
+		TotalTokens:      int(tk.TotalTokens),
+	}
+	if tk.CachedTokens > 0 {
+		out.PromptTokensDetails = &openai.PromptTokensDetails{
+			CachedTokens: int(tk.CachedTokens),
+		}
+	}
+	if tk.ReasoningTokens > 0 {
+		out.CompletionTokensDetails = &openai.CompletionTokensDetails{
+			ReasoningTokens: int(tk.ReasoningTokens),
+		}
+	}
+	return out
+}
+
+func newCompletionID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "chatcmpl-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeOpenAIError(w http.ResponseWriter, status int, msg, errType, code string) {
+	writeJSON(w, status, openai.ErrorResponse{
+		Error: openai.ErrorDetail{
+			Message: msg,
+			Type:    errType,
+			Code:    code,
+		},
+	})
+}

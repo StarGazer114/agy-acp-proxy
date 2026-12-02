@@ -1,0 +1,19 @@
+[Unit]
+Description=AGY ACP to OpenAI Standard API Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace <your-user> with the system user that logged in to `agy`
+# (for root, set User=root, WorkingDirectory=/opt/agy-acp-proxy, HOME=/root)
+User=<your-user>
+WorkingDirectory=/opt/agy-acp-proxy
+Environment=HOME=/home/<your-user>
+Environment=PATH=/home/<your-user>/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/agy-acp-proxy/agy-acp-proxy --config /opt/agy-acp-proxy/config.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1017 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agy_acp/internal/acp"
+	"agy_acp/internal/config"
+	"agy_acp/internal/openai"
+	"agy_acp/internal/quota"
+	"agy_acp/internal/session"
+)
+
+const mockArgFlag = "-test.run=^TestHelperMockACP$"
+
+type mockPromptLog struct {
+	Method    string            `json:"method"`
+	SessionID string            `json:"session_id"`
+	Blocks    []acp.PromptBlock `json:"blocks,omitempty"`
+	Mode      string            `json:"mode,omitempty"`
+	PermKind  string            `json:"perm_kind,omitempty"`
+}
+
+// TestHelperMockACP acts as a mock `agy acp` stdio server when invoked as a subprocess.
+func TestHelperMockACP(t *testing.T) {
+	isMock := false
+	for _, a := range os.Args {
+		if a == mockArgFlag {
+			isMock = true
+			break
+		}
+	}
+	if !isMock {
+		return
+	}
+
+	logPath := os.Getenv("MOCK_ACP_LOG")
+	appendLog := func(entry mockPromptLog) {
+		if logPath == "" {
+			return
+		}
+		b, _ := json.Marshal(entry)
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err == nil {
+			_, _ = f.Write(append(b, '\n'))
+			_ = f.Close()
+		}
+	}
+
+	sessionCounter := 0
+	sessionHistory := map[string][]string{}
+	sessionModes := map[string]string{}
+
+	reader := bufio.NewReader(os.Stdin)
+	writeFrame := func(v interface{}) {
+		b, _ := json.Marshal(v)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+
+	for {
+		line, err := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var msg acp.RPCMessage
+			if uErr := json.Unmarshal(trimmed, &msg); uErr == nil {
+				switch msg.Method {
+				case "initialize":
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result": map[string]interface{}{
+							"protocolVersion": 1,
+							"agentInfo": map[string]string{
+								"name":    "Mock Antigravity ACP",
+								"version": "1.5.12-test",
+							},
+						},
+					})
+
+				case "session/new":
+					var p acp.SessionNewParams
+					_ = json.Unmarshal(msg.Params, &p)
+					sessionCounter++
+					sid := fmt.Sprintf("mock-sess-%d", sessionCounter)
+					appendLog(mockPromptLog{Method: "session/new", SessionID: sid})
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result": map[string]interface{}{
+							"sessionId": sid,
+							"models": map[string]interface{}{
+								"currentModelId": "gemini-4-hydrogen-low",
+								"availableModels": []map[string]string{
+									{"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+									{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+								},
+							},
+							"configOptions": []map[string]interface{}{
+								{
+									"id": "model",
+									"options": []map[string]string{
+										{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+									},
+								},
+							},
+						},
+					})
+
+				case "session/resume":
+					var p acp.SessionResumeParams
+					_ = json.Unmarshal(msg.Params, &p)
+					appendLog(mockPromptLog{Method: "session/resume", SessionID: p.SessionID})
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result": map[string]interface{}{
+							"sessionId": p.SessionID,
+							"models": map[string]interface{}{
+								"currentModelId":  "gemini-4-hydrogen-low",
+								"availableModels": []map[string]string{},
+							},
+							"configOptions": []interface{}{},
+						},
+					})
+
+				case "session/set_model":
+					writeFrame(map[string]interface{}{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]interface{}{}})
+
+				case "session/set_config_option":
+					var p acp.SetConfigOptionParams
+					_ = json.Unmarshal(msg.Params, &p)
+					if p.ConfigID == "mode" {
+						sessionModes[p.SessionID] = p.Value
+					}
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result":  map[string]interface{}{"configOptions": []interface{}{}},
+					})
+
+				case "session/close":
+					writeFrame(map[string]interface{}{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]interface{}{}})
+
+				case "session/prompt":
+					var p acp.SessionPromptParams
+					_ = json.Unmarshal(msg.Params, &p)
+					appendLog(mockPromptLog{
+						Method:    "session/prompt",
+						SessionID: p.SessionID,
+						Blocks:    p.Prompt,
+						Mode:      sessionModes[p.SessionID],
+					})
+
+					var incomingText strings.Builder
+					for _, b := range p.Prompt {
+						incomingText.WriteString(b.Text)
+					}
+					promptStr := incomingText.String()
+					sessionHistory[p.SessionID] = append(sessionHistory[p.SessionID], promptStr)
+
+					// Test permission callback on special trigger.
+					if strings.Contains(promptStr, "TRIGGER_PERM") {
+						writeFrame(map[string]interface{}{
+							"jsonrpc": "2.0",
+							"id":      9001,
+							"method":  "session/request_permission",
+							"params": map[string]interface{}{
+								"sessionId": p.SessionID,
+								"options": []map[string]string{
+									{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+									{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+								},
+							},
+						})
+						permLine, _ := reader.ReadBytes('\n')
+						var permResp struct {
+							Result acp.PermissionResponseResult `json:"result"`
+						}
+						_ = json.Unmarshal(bytes.TrimSpace(permLine), &permResp)
+						appendLog(mockPromptLog{
+							Method:    "permission_reply",
+							SessionID: p.SessionID,
+							PermKind:  permResp.Result.Outcome.OptionID,
+						})
+					}
+
+					// Stream thought chunk.
+					if strings.Contains(promptStr, "SLOW_STREAM") {
+						time.Sleep(1500 * time.Millisecond)
+					}
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]interface{}{
+							"sessionId": p.SessionID,
+							"update": map[string]interface{}{
+								"sessionUpdate": "agent_thought_chunk",
+								"content":       map[string]string{"type": "text", "text": "thinking step"},
+							},
+						},
+					})
+
+					// Choose answer text based on prompt / tool test.
+					replyText := fmt.Sprintf("reply(%d): %s", len(sessionHistory[p.SessionID]), promptStr)
+					if strings.Contains(promptStr, "USE_TOOL") {
+						replyText = `<agy_tool_call>{"name":"get_weather","arguments":{"city":"Beijing"}}</agy_tool_call>`
+					} else if strings.Contains(promptStr, "<agy_tool_result") {
+						replyText = "Weather is 25C."
+					} else if strings.Contains(promptStr, "Ingestion Only") {
+						replyText = "OK"
+					}
+
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]interface{}{
+							"sessionId": p.SessionID,
+							"update": map[string]interface{}{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]string{"type": "text", "text": replyText},
+							},
+						},
+					})
+
+					cached := 0
+					uncachedInput := 1500
+					if len(sessionHistory[p.SessionID]) > 1 {
+						cached = 1200
+						uncachedInput = 300
+					}
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result": map[string]interface{}{
+							"stopReason": "end_turn",
+							"usage": map[string]int{
+								"inputTokens":      uncachedInput,
+								"outputTokens":     20,
+								"cachedReadTokens": cached,
+								"thoughtTokens":    5,
+								"totalTokens":      1520,
+							},
+						},
+					})
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func newTestServer(t *testing.T, storePath, logPath string) (*Server, *acp.Client, *session.Manager) {
+	t.Helper()
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	cfg := config.DefaultConfig()
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(filepath.Dir(storePath), "config.json")
+	cfg.WorkspaceDir = t.TempDir()
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	return srv, acpClient, mgr
+}
+
+func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+
+	srv, client1, _ := newTestServer(t, storePath, logPath)
+	ts := httptest.NewServer(srv.Handler())
+
+	// 1. /v1/models
+	resp, err := http.Get(ts.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models failed: %v", err)
+	}
+	var models openai.ModelList
+	_ = json.NewDecoder(resp.Body).Decode(&models)
+	_ = resp.Body.Close()
+	if len(models.Data) < 2 {
+		t.Fatalf("expected models from mock ACP, got %+v", models)
+	}
+
+	// 2. Turn 1: MISS
+	turn1Req := openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
+			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
+		},
+	}
+	r1, hdr1 := postChat(t, ts.URL, turn1Req, nil)
+	if hdr1.Get("X-AGY-Cache-Status") != session.CacheStatusMiss {
+		t.Fatalf("turn 1 expected MISS, got %s", hdr1.Get("X-AGY-Cache-Status"))
+	}
+	sid1 := hdr1.Get("X-AGY-Session-Id")
+	if sid1 == "" {
+		t.Fatalf("missing X-AGY-Session-Id")
+	}
+	if r1.Choices[0].Message.ReasoningContent != "thinking step" {
+		t.Fatalf("expected reasoning_content, got %q", r1.Choices[0].Message.ReasoningContent)
+	}
+
+	// 3. Turn 2 (without explicit session ID, and dropping reasoning_content): HIT + delta only!
+	turn2Req := openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
+			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"What is the code?"`)},
+		},
+	}
+	r2, hdr2 := postChat(t, ts.URL, turn2Req, nil)
+	if hdr2.Get("X-AGY-Cache-Status") != session.CacheStatusHit {
+		t.Fatalf("turn 2 expected HIT, got %s", hdr2.Get("X-AGY-Cache-Status"))
+	}
+	if hdr2.Get("X-AGY-Session-Id") != sid1 {
+		t.Fatalf("turn 2 expected same session %s, got %s", sid1, hdr2.Get("X-AGY-Session-Id"))
+	}
+	if r2.Usage == nil || r2.Usage.PromptTokensDetails == nil || r2.Usage.PromptTokensDetails.CachedTokens != 1200 {
+		t.Fatalf("expected cached_tokens=1200, got %+v", r2.Usage)
+	}
+	if r2.Usage.PromptTokens != 1500 || r2.Usage.TotalTokens != 1520 {
+		t.Fatalf("expected prompt_tokens=1500 and total_tokens=1520, got %+v", r2.Usage)
+	}
+	if r2.Usage.CompletionTokensDetails == nil || r2.Usage.CompletionTokensDetails.ReasoningTokens != 5 {
+		t.Fatalf("expected reasoning_tokens=5, got %+v", r2.Usage)
+	}
+
+	// Simulate proxy restart reading the same storePath.
+	ts.Close()
+	_ = client1.Close()
+
+	srv2, client2, _ := newTestServer(t, storePath, logPath)
+	defer client2.Close()
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	// 4. Turn 3 after restart: RESUMED via session/resume on same sessionId + streaming SSE!
+	turn3Req := openai.ChatCompletionRequest{
+		Model:  "gemini-4-hydrogen-low",
+		Stream: true,
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
+			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"What is the code?"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r2.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"Final turn SSE"`)},
+		},
+	}
+	sseBody, hdr3 := postChatRaw(t, ts2.URL, turn3Req, nil)
+	if hdr3.Get("X-AGY-Cache-Status") != session.CacheStatusResumed {
+		t.Fatalf("turn 3 expected RESUMED, got %s", hdr3.Get("X-AGY-Cache-Status"))
+	}
+	if hdr3.Get("X-AGY-Session-Id") != sid1 {
+		t.Fatalf("turn 3 expected resumed session %s, got %s", sid1, hdr3.Get("X-AGY-Session-Id"))
+	}
+	if !strings.Contains(sseBody, `"reasoning_content":"thinking step"`) || !strings.Contains(sseBody, "data: [DONE]") {
+		t.Fatalf("unexpected SSE output: %s", sseBody)
+	}
+
+	// 5. Tool call roundtrip + permission check (gateway rejects, agent allows).
+	toolReq1 := openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Tools: []openai.Tool{{
+			Type: "function",
+			Function: openai.ToolFunction{
+				Name:       "get_weather",
+				Parameters: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`),
+			},
+		}},
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"USE_TOOL TRIGGER_PERM"`)},
+		},
+	}
+	tr1, tHdr1 := postChat(t, ts2.URL, toolReq1, nil)
+	if tr1.Choices[0].FinishReason != "tool_calls" || len(tr1.Choices[0].Message.ToolCalls) != 1 {
+		t.Fatalf("expected tool_calls finish reason, got %+v", tr1.Choices[0])
+	}
+	toolCallID := tr1.Choices[0].Message.ToolCalls[0].ID
+
+	toolReq2 := openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Tools: toolReq1.Tools,
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"USE_TOOL TRIGGER_PERM"`)},
+			{Role: "assistant", Content: json.RawMessage(`null`), ToolCalls: tr1.Choices[0].Message.ToolCalls},
+			{Role: "tool", ToolCallID: toolCallID, Name: "get_weather", Content: json.RawMessage(`"25C"`)},
+		},
+	}
+	tr2, tHdr2 := postChat(t, ts2.URL, toolReq2, nil)
+	if tHdr2.Get("X-AGY-Cache-Status") != session.CacheStatusHit || tHdr2.Get("X-AGY-Session-Id") != tHdr1.Get("X-AGY-Session-Id") {
+		t.Fatalf("expected HIT on same session for tool result: %s vs %s (%s)", tHdr2.Get("X-AGY-Session-Id"), tHdr1.Get("X-AGY-Session-Id"), tHdr2.Get("X-AGY-Cache-Status"))
+	}
+	if tr2.Choices[0].Message.Content == nil || *tr2.Choices[0].Message.Content != "Weather is 25C." {
+		t.Fatalf("unexpected tool roundtrip answer: %+v", tr2.Choices[0].Message)
+	}
+
+	// Test agent mode permission approval.
+	_, _ = postChat(t, ts2.URL, openai.ChatCompletionRequest{
+		Model:    "gemini-4-hydrogen-low:agent",
+		Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"TRIGGER_PERM"`)}},
+	}, nil)
+
+	// Verify mock ACP logs prove delta-only forwarding and permission decisions.
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read mock log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	var promptCalls []mockPromptLog
+	var permReplies []string
+	for _, l := range lines {
+		var entry mockPromptLog
+		if err := json.Unmarshal([]byte(l), &entry); err == nil {
+			if entry.Method == "session/prompt" {
+				promptCalls = append(promptCalls, entry)
+			} else if entry.Method == "permission_reply" {
+				permReplies = append(permReplies, entry.PermKind)
+			}
+		}
+	}
+
+	if len(promptCalls) < 3 {
+		t.Fatalf("expected at least 3 prompt calls, got %d", len(promptCalls))
+	}
+	// Turn 2 prompt (index 1) must ONLY contain "What is the code?", not Turn 1's "Remember code X99".
+	if len(promptCalls[1].Blocks) != 1 || promptCalls[1].Blocks[0].Text != "What is the code?" {
+		t.Fatalf("turn 2 should only send delta prompt, got %+v", promptCalls[1].Blocks)
+	}
+	// Turn 3 prompt (index 2) after restart must ONLY contain "Final turn SSE".
+	if len(promptCalls[2].Blocks) != 1 || promptCalls[2].Blocks[0].Text != "Final turn SSE" {
+		t.Fatalf("turn 3 should only send delta prompt, got %+v", promptCalls[2].Blocks)
+	}
+	if len(permReplies) != 2 || permReplies[0] != "reject_once" || permReplies[1] != "allow_once" {
+		t.Fatalf("unexpected permission decisions (expected reject_once then allow_once): %v", permReplies)
+	}
+}
+
+func TestWebUIDashboardAndConfigHotReload(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+
+	srv, acpClient, _ := newTestServer(t, storePath, logPath)
+	defer acpClient.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Root redirects to /ui/ and /ui/ returns HTML WebUI; unknown path returns 404 JSON.
+	noRedirClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	rootResp, err := noRedirClient.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	_ = rootResp.Body.Close()
+	if rootResp.StatusCode != http.StatusFound || rootResp.Header.Get("Location") != "/ui/" {
+		t.Fatalf("expected 302 -> /ui/, got %d location=%q", rootResp.StatusCode, rootResp.Header.Get("Location"))
+	}
+
+	uiResp, err := http.Get(ts.URL + "/ui/")
+	if err != nil {
+		t.Fatalf("GET /ui/ failed: %v", err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "AGY ACP") {
+		t.Fatalf("expected WebUI HTML 200 OK, got status=%d", uiResp.StatusCode)
+	}
+
+	notFoundResp, err := http.Get(ts.URL + "/v1/does_not_exist")
+	if err != nil {
+		t.Fatalf("GET 404 failed: %v", err)
+	}
+	_ = notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown route, got %d", notFoundResp.StatusCode)
+	}
+
+	// 2. Run 2 chat turns and inspect /api/dashboard token & model telemetry.
+	r1, hdr1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model:    "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"Turn one"`)}},
+	}, nil)
+	sid := hdr1.Get("X-AGY-Session-Id")
+
+	_, _ = postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"Turn one"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"Turn two"`)},
+		},
+	}, nil)
+
+	dashResp, err := http.Get(ts.URL + "/api/dashboard")
+	if err != nil {
+		t.Fatalf("GET /api/dashboard failed: %v", err)
+	}
+	var dash struct {
+		Stats      session.ManagerStats      `json:"stats"`
+		ModelStats []session.ModelUsageStats `json:"model_stats"`
+		Sessions   []session.SessionInfo     `json:"sessions"`
+		Recent     []session.TurnLogEntry    `json:"recent_requests"`
+		Models     struct {
+			AvailableModels []acp.ModelInfo `json:"available_models"`
+		} `json:"models"`
+	}
+	_ = json.NewDecoder(dashResp.Body).Decode(&dash)
+	_ = dashResp.Body.Close()
+
+	if dash.Stats.TotalRequests != 2 || dash.Stats.CacheHits != 1 || dash.Stats.CacheMisses != 1 {
+		t.Fatalf("unexpected dashboard stats: %+v", dash.Stats)
+	}
+	if dash.Stats.Tokens.TotalTokens != 3040 || dash.Stats.Tokens.CachedTokens != 1200 || dash.Stats.Tokens.ReasoningTokens != 10 {
+		t.Fatalf("unexpected dashboard token totals: %+v", dash.Stats.Tokens)
+	}
+	if len(dash.ModelStats) != 1 || dash.ModelStats[0].ModelID != "gemini-4-hydrogen-low" || dash.ModelStats[0].Tokens.TotalTokens != 3040 {
+		t.Fatalf("unexpected model_stats: %+v", dash.ModelStats)
+	}
+	if len(dash.Sessions) != 1 || dash.Sessions[0].Tokens.TotalTokens != 3040 || !dash.Sessions[0].OpenInACP {
+		t.Fatalf("unexpected session token info: %+v", dash.Sessions)
+	}
+	if len(dash.Recent) != 2 || len(dash.Models.AvailableModels) < 2 {
+		t.Fatalf("unexpected recent=%d models=%d", len(dash.Recent), len(dash.Models.AvailableModels))
+	}
+
+	// 3. Close open session from WebUI API -> verify session remains tracked and next turn RESUMES.
+	closeReqBody, _ := json.Marshal(map[string]string{"session_id": sid})
+	closeResp, err := http.Post(ts.URL+"/api/sessions/close", "application/json", bytes.NewReader(closeReqBody))
+	if err != nil {
+		t.Fatalf("POST /api/sessions/close failed: %v", err)
+	}
+	_ = closeResp.Body.Close()
+	if closeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on session close, got %d", closeResp.StatusCode)
+	}
+
+	// 4. PUT /api/config hot-reloads thinking_format and model_aliases and writes config.json.
+	cfgGet, err := http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatalf("GET /api/config failed: %v", err)
+	}
+	var cfgEnvelope struct {
+		ConfigPath string        `json:"config_path"`
+		Config     config.Config `json:"config"`
+	}
+	_ = json.NewDecoder(cfgGet.Body).Decode(&cfgEnvelope)
+	_ = cfgGet.Body.Close()
+
+	cfgEnvelope.Config.ThinkingFormat = config.ThinkingThinkTags
+	cfgEnvelope.Config.ModelAliases["hot-alias"] = "gemini-4-hydrogen-low"
+	putBytes, _ := json.Marshal(cfgEnvelope.Config)
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", bytes.NewReader(putBytes))
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /api/config failed: %v", err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/config, got %d", putResp.StatusCode)
+	}
+
+	// Verify hot-reloaded alias & thinking_format work immediately on resumed session!
+	r3, hdr3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "hot-alias",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"Turn one"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"Turn two"`)},
+			{Role: "assistant", Content: json.RawMessage(`"reply(2): Turn two"`)},
+			{Role: "user", Content: json.RawMessage(`"Turn three"`)},
+		},
+	}, nil)
+	if hdr3.Get("X-AGY-Cache-Status") != session.CacheStatusResumed || hdr3.Get("X-AGY-Session-Id") != sid {
+		t.Fatalf("expected RESUMED on closed session %s, got %s (%s)", sid, hdr3.Get("X-AGY-Cache-Status"), hdr3.Get("X-AGY-Session-Id"))
+	}
+	if r3.Choices[0].Message.Content == nil || !strings.Contains(*r3.Choices[0].Message.Content, "<think>") {
+		t.Fatalf("expected <think> tag after hot-reloading thinking_format=think_tags, got %+v", r3.Choices[0].Message.Content)
+	}
+
+	// 5. Reset stats preserves cached sessions while zeroing token counters.
+	resetResp, err := http.Post(ts.URL+"/api/stats/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/stats/reset failed: %v", err)
+	}
+	_ = resetResp.Body.Close()
+	dashAfterReset, _ := http.Get(ts.URL + "/api/dashboard")
+	var dash2 struct {
+		Stats    session.ManagerStats  `json:"stats"`
+		Sessions []session.SessionInfo `json:"sessions"`
+	}
+	_ = json.NewDecoder(dashAfterReset.Body).Decode(&dash2)
+	_ = dashAfterReset.Body.Close()
+	if dash2.Stats.Tokens.TotalTokens != 0 || len(dash2.Sessions) != 1 {
+		t.Fatalf("expected zeroed tokens while keeping 1 tracked session, got stats=%+v sessions=%d", dash2.Stats, len(dash2.Sessions))
+	}
+}
+
+func TestWebUIMandatoryAPIKeyGate(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	cfg := config.DefaultConfig()
+	cfg.APIKey = "sk-test-secret-123"
+	cfg.WebUIEnabled = true
+	cfg.WebUIRequireAPIKey = true
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	noRedir := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// Unauthenticated /ui/ and / redirect to /ui/login without leaking dashboard HTML.
+	for _, entry := range []string{"/", "/ui", "/ui/", "/ui/index.html"} {
+		resp, err := noRedir.Get(ts.URL + entry)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", entry, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/ui/login" {
+			t.Fatalf("GET %s expected 302 -> /ui/login, got %d loc=%q", entry, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+
+	// Unauthenticated static assets & APIs must return 401.
+	for _, blocked := range []string{"/ui/app.js", "/ui/styles.css", "/api/dashboard", "/api/config", "/v1/models"} {
+		resp, err := noRedir.Get(ts.URL + blocked)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", blocked, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GET %s expected 401, got %d", blocked, resp.StatusCode)
+		}
+	}
+
+	// /healthz stays minimal without leaking paths/stats when unauthenticated.
+	hzResp, err := noRedir.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	hzBody, _ := io.ReadAll(hzResp.Body)
+	_ = hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusOK || strings.Contains(string(hzBody), "agy_bin") {
+		t.Fatalf("unexpected unauth /healthz response (%d): %s", hzResp.StatusCode, string(hzBody))
+	}
+
+	// /ui/login serves login page.
+	loginPageResp, err := noRedir.Get(ts.URL + "/ui/login")
+	if err != nil {
+		t.Fatalf("GET /ui/login failed: %v", err)
+	}
+	loginHTML, _ := io.ReadAll(loginPageResp.Body)
+	_ = loginPageResp.Body.Close()
+	if loginPageResp.StatusCode != http.StatusOK || !strings.Contains(string(loginHTML), "/api/auth/login") {
+		t.Fatalf("expected login page HTML, got %d", loginPageResp.StatusCode)
+	}
+
+	// Wrong key -> 401.
+	badResp, err := noRedir.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"api_key":"wrong"}`))
+	if err != nil {
+		t.Fatalf("bad login failed: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong key, got %d", badResp.StatusCode)
+	}
+
+	// Valid login via cookie jar grants access to /ui/, /ui/app.js, and /api/dashboard.
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	goodResp, err := browser.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"api_key":"sk-test-secret-123"}`))
+	if err != nil {
+		t.Fatalf("good login failed: %v", err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid key, got %d", goodResp.StatusCode)
+	}
+
+	for _, allowed := range []string{"/ui/", "/ui/app.js", "/api/dashboard"} {
+		r, err := browser.Get(ts.URL + allowed)
+		if err != nil {
+			t.Fatalf("browser GET %s failed: %v", allowed, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("browser GET %s expected 200 after login, got %d", allowed, r.StatusCode)
+		}
+	}
+
+	// Bearer token still works for OpenAI SDKs.
+	reqModels, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
+	reqModels.Header.Set("Authorization", "Bearer sk-test-secret-123")
+	modelsResp, err := noRedir.Do(reqModels)
+	if err != nil {
+		t.Fatalf("Bearer GET /v1/models failed: %v", err)
+	}
+	_ = modelsResp.Body.Close()
+	if modelsResp.StatusCode != http.StatusOK {
+		t.Fatalf("Bearer GET /v1/models expected 200, got %d", modelsResp.StatusCode)
+	}
+
+	// Logout clears cookie and blocks access again.
+	logoutResp, err := browser.Post(ts.URL+"/api/auth/logout", "application/json", nil)
+	if err != nil {
+		t.Fatalf("logout failed: %v", err)
+	}
+	_ = logoutResp.Body.Close()
+	afterLogout, err := browser.Get(ts.URL + "/api/dashboard")
+	if err != nil {
+		t.Fatalf("post-logout check failed: %v", err)
+	}
+	_ = afterLogout.Body.Close()
+	if afterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", afterLogout.StatusCode)
+	}
+
+	// Query param ?api_key= bootstrap sets cookie and redirects cleanly to /ui/.
+	jar2, _ := cookiejar.New(nil)
+	browser2 := &http.Client{Jar: jar2}
+	bootResp, err := browser2.Get(ts.URL + "/ui/?api_key=sk-test-secret-123")
+	if err != nil {
+		t.Fatalf("query key bootstrap failed: %v", err)
+	}
+	bootBody, _ := io.ReadAll(bootResp.Body)
+	_ = bootResp.Body.Close()
+	if bootResp.StatusCode != http.StatusOK || !strings.Contains(string(bootBody), "AGY ACP") {
+		t.Fatalf("expected WebUI HTML after query bootstrap, got %d", bootResp.StatusCode)
+	}
+}
+
+func TestServerChunkedPromptIngestion(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	cfg := config.DefaultConfig()
+	cfg.PromptChunkMaxBytes = 4096
+	cfg.SSEHeartbeatSeconds = 1
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	longPart1 := strings.Repeat("这是第一段测试小说上下文，用来验证多轮自动分片不会截断任何字节。\n\n", 120)
+	longTail := "FINAL_MARKER_OK"
+	req1 := openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(mustJSON(longPart1 + longTail))},
+		},
+	}
+
+	r1, hdr1 := postChat(t, ts.URL, req1, nil)
+	if hdr1.Get("X-AGY-Prompt-Chunks") == "" || hdr1.Get("X-AGY-Prompt-Chunks") == "1" || hdr1.Get("X-AGY-Prompt-Chunks") == "2" {
+		t.Fatalf("expected X-AGY-Prompt-Chunks >= 3, got %q", hdr1.Get("X-AGY-Prompt-Chunks"))
+	}
+	sid := hdr1.Get("X-AGY-Session-Id")
+	if r1.Choices[0].Message.Content == nil || !strings.Contains(*r1.Choices[0].Message.Content, longTail) {
+		t.Fatalf("expected final chunk answer containing %s, got %+v", longTail, r1.Choices[0].Message.Content)
+	}
+	if strings.HasPrefix(*r1.Choices[0].Message.Content, "OK") {
+		t.Fatalf("intermediate OK leaked into client response: %q", *r1.Choices[0].Message.Content)
+	}
+
+	// Verify ACP received multiple prompt calls for sid, with intermediate Ingestion Only headers.
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read mock log: %v", err)
+	}
+	var sessionPrompts []mockPromptLog
+	for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+		var entry mockPromptLog
+		if err := json.Unmarshal([]byte(line), &entry); err == nil && entry.Method == "session/prompt" && entry.SessionID == sid {
+			sessionPrompts = append(sessionPrompts, entry)
+		}
+	}
+	if len(sessionPrompts) < 3 {
+		t.Fatalf("expected >= 3 ACP prompt calls on session %s, got %d", sid, len(sessionPrompts))
+	}
+	for i := 0; i < len(sessionPrompts)-1; i++ {
+		if len(sessionPrompts[i].Blocks) == 0 || !strings.Contains(sessionPrompts[i].Blocks[0].Text, "Ingestion Only") {
+			t.Fatalf("prefix chunk %d missing Ingestion Only instruction", i)
+		}
+	}
+	if !strings.Contains(sessionPrompts[len(sessionPrompts)-1].Blocks[0].Text, "Final Part") {
+		t.Fatalf("final chunk missing Final Part instruction")
+	}
+
+	// Subsequent short turn must HIT cache cleanly on the same session.
+	req2 := openai.ChatCompletionRequest{
+		Model:  "gemini-4-hydrogen-low",
+		Stream: true,
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(mustJSON(longPart1 + longTail))},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(`"Follow-up after chunked turn"`)},
+		},
+	}
+	sseBody, hdr2 := postChatRaw(t, ts.URL, req2, nil)
+	if hdr2.Get("X-AGY-Cache-Status") != session.CacheStatusHit || hdr2.Get("X-AGY-Session-Id") != sid {
+		t.Fatalf("expected HIT on same session %s after chunked turn, got %s (%s)",
+			sid, hdr2.Get("X-AGY-Cache-Status"), hdr2.Get("X-AGY-Session-Id"))
+	}
+	if hdr2.Get("X-AGY-Prompt-Chunks") != "1" || !strings.Contains(sseBody, "Follow-up after chunked turn") {
+		t.Fatalf("unexpected follow-up SSE response: chunks=%q body=%s", hdr2.Get("X-AGY-Prompt-Chunks"), sseBody)
+	}
+}
+
+func TestServerSSEHeartbeatAndNoConnectionHeader(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	cfg := config.DefaultConfig()
+	cfg.SSEHeartbeatSeconds = 1
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, hdr := postChatRaw(t, ts.URL, openai.ChatCompletionRequest{
+		Model:  "gemini-4-hydrogen-low",
+		Stream: true,
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"SLOW_STREAM heartbeat test"`)},
+		},
+	}, nil)
+
+	if conn := hdr.Get("Connection"); conn != "" {
+		t.Fatalf("expected no Connection header on SSE response (HTTP/2 safe), got %q", conn)
+	}
+	if !strings.Contains(body, ": keepalive\n\n") {
+		t.Fatalf("expected SSE keepalive comment in slow stream, got:\n%s", body)
+	}
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("expected SSE stream to end cleanly with data: [DONE], got tail %q", body[maxInt(0, len(body)-80):])
+	}
+}
+
+func TestServerQuotaEndpoint(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	tokenPath := filepath.Join(tmpDir, "token.json")
+	_ = os.WriteFile(tokenPath, []byte(`{"token":{"access_token":"mock-tok","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","id_token_email":"u@example.com"}`), 0600)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			_, _ = w.Write([]byte(`{"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"},"cloudaicompanionProject":"p1"}`))
+		case "/v1internal:retrieveUserQuotaSummary":
+			_, _ = w.Write([]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.75}]}]}`))
+		case "/v1internal:retrieveUserQuota":
+			_, _ = w.Write([]byte(`{"buckets":[{"modelId":"gemini-3-flash","remainingFraction":0.8,"tokenType":"WTUS"}]}`))
+		case "/v1internal:fetchAvailableModels":
+			_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{"displayName":"Gemini 3 Flash","quotaInfo":{"remainingFraction":0.8}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.APIKey = "sk-quota-test"
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, _ := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	srv.SetQuotaFetcher(quota.NewFetcher(upstream.URL, tokenPath, nil))
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	unauthResp, err := http.Get(ts.URL + "/api/quota")
+	if err != nil {
+		t.Fatalf("unauth GET /api/quota failed: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth /api/quota, got %d", unauthResp.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/quota?refresh=1", nil)
+	req.Header.Set("Authorization", "Bearer sk-quota-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/quota failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for authed /api/quota, got %d", resp.StatusCode)
+	}
+	var snap quota.Snapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode quota snapshot: %v", err)
+	}
+	if !snap.Available || snap.Account.TierName != "Google AI Pro" || len(snap.Pools) != 1 || snap.Pools[0].RemainingPercent != 80 {
+		t.Fatalf("unexpected /api/quota snapshot: %+v", snap)
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func postChat(t *testing.T, baseURL string, req openai.ChatCompletionRequest, headers map[string]string) (openai.ChatCompletionResponse, http.Header) {
+	t.Helper()
+	raw, hdr := postChatRaw(t, baseURL, req, headers)
+	var out openai.ChatCompletionResponse
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("decode response JSON failed: %v\nbody: %s", err, raw)
+	}
+	return out, hdr
+}
+
+func postChatRaw(t *testing.T, baseURL string, req openai.ChatCompletionRequest, headers map[string]string) (string, http.Header) {
+	t.Helper()
+	b, _ := json.Marshal(req)
+	httpReq, err := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", resp.StatusCode, string(body))
+	}
+	return string(body), resp.Header
+}
+
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

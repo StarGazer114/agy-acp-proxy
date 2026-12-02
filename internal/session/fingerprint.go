@@ -1,0 +1,260 @@
+package session
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"agy_acp/internal/bridge"
+	"agy_acp/internal/openai"
+)
+
+// RequestFingerprint holds normalized prompts, system hashes, and cumulative chain hashes
+// for every conversation message in an OpenAI `/v1/chat/completions` request.
+type RequestFingerprint struct {
+	Mode                   string
+	Cwd                    string
+	UserSystemPrompt       string
+	FullSystemInstructions string
+	SystemHash             string
+	ToolsEnabled           bool
+	ConvMessages           []openai.ChatMessage
+	Hashes                 []string
+}
+
+// SplitAndFingerprint splits leading system/developer messages from conversation turns,
+// builds the effective system instructions, and computes cumulative SHA-256 chain hashes.
+func SplitAndFingerprint(mode, cwd string, req *openai.ChatCompletionRequest) (*RequestFingerprint, error) {
+	if req == nil || len(req.Messages) == 0 {
+		return nil, fmt.Errorf("messages must not be empty")
+	}
+
+	var sysParts []string
+	splitIdx := 0
+	for splitIdx < len(req.Messages) {
+		role := strings.ToLower(strings.TrimSpace(req.Messages[splitIdx].Role))
+		if role != "system" && role != "developer" {
+			break
+		}
+		if txt := strings.TrimSpace(req.Messages[splitIdx].ExtractPlainText()); txt != "" {
+			sysParts = append(sysParts, txt)
+		}
+		splitIdx++
+	}
+
+	if splitIdx >= len(req.Messages) {
+		return nil, fmt.Errorf("messages must contain at least one non-system conversation message")
+	}
+
+	userSystem := strings.Join(sysParts, "\n\n")
+	conv := make([]openai.ChatMessage, len(req.Messages)-splitIdx)
+	copy(conv, req.Messages[splitIdx:])
+
+	toolsEnabled := len(req.Tools) > 0 && !bridge.IsToolChoiceNone(req.ToolChoice)
+	var activeTools []openai.Tool
+	if toolsEnabled {
+		activeTools = req.Tools
+	}
+	fullSystem := bridge.BuildSystemInstructions(mode, userSystem, activeTools, req.ToolChoice)
+	sysHash := computeSystemHash(mode, cwd, userSystem, activeTools)
+
+	hashes := make([]string, len(conv))
+	prev := sysHash
+	for i := range conv {
+		digest := canonicalMessageDigest(conv[i])
+		prev = ChainHash(prev, digest)
+		hashes[i] = prev
+	}
+
+	return &RequestFingerprint{
+		Mode:                   mode,
+		Cwd:                    cwd,
+		UserSystemPrompt:       userSystem,
+		FullSystemInstructions: fullSystem,
+		SystemHash:             sysHash,
+		ToolsEnabled:           toolsEnabled,
+		ConvMessages:           conv,
+		Hashes:                 hashes,
+	}, nil
+}
+
+// ChainHash computes SHA-256(prevHash + "\n" + canonicalDigest).
+func ChainHash(prevHash, canonicalDigest string) string {
+	h := sha256.New()
+	h.Write([]byte(prevHash))
+	h.Write([]byte{'\n'})
+	h.Write([]byte(canonicalDigest))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// AssistantMessageDigest returns the canonical message digest for a completed assistant reply,
+// matching what `canonicalMessageDigest` produces when the client sends it back next turn.
+func AssistantMessageDigest(contentText string, toolCalls []openai.ToolCall) string {
+	var rawContent json.RawMessage
+	if trimmed := strings.TrimSpace(contentText); trimmed != "" {
+		rawContent, _ = json.Marshal(trimmed)
+	}
+	msg := openai.ChatMessage{
+		Role:      "assistant",
+		Content:   rawContent,
+		ToolCalls: toolCalls,
+	}
+	return canonicalMessageDigest(msg)
+}
+
+func computeSystemHash(mode, cwd, userSystem string, tools []openai.Tool) string {
+	type canonTool struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+	}
+	canonTools := make([]canonTool, 0, len(tools))
+	for _, t := range tools {
+		params := compactJSONRaw(t.Function.Parameters)
+		canonTools = append(canonTools, canonTool{
+			Name:        strings.TrimSpace(t.Function.Name),
+			Description: strings.TrimSpace(t.Function.Description),
+			Parameters:  params,
+		})
+	}
+	payload := struct {
+		Mode   string      `json:"mode"`
+		Cwd    string      `json:"cwd"`
+		System string      `json:"system"`
+		Tools  []canonTool `json:"tools,omitempty"`
+	}{
+		Mode:   mode,
+		Cwd:    cwd,
+		System: strings.TrimSpace(userSystem),
+		Tools:  canonTools,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+type canonPart struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+	URL  string `json:"url,omitempty"`
+}
+
+type canonToolCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type canonMsg struct {
+	Role       string          `json:"role"`
+	Name       string          `json:"name,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Parts      []canonPart     `json:"parts,omitempty"`
+	ToolCalls  []canonToolCall `json:"tool_calls,omitempty"`
+}
+
+// canonicalMessageDigest creates a deterministic representation of a ChatMessage.
+// For assistant messages it intentionally ignores `reasoning_content` and strips leading
+// `<think>...</think>` blocks so clients that drop or keep thinking still hit cache.
+func canonicalMessageDigest(msg openai.ChatMessage) string {
+	role := strings.ToLower(strings.TrimSpace(msg.Role))
+	parts, err := msg.ExtractContentParts()
+
+	var normParts []canonPart
+	if err == nil {
+		for _, p := range parts {
+			switch p.Type {
+			case "image_url":
+				if p.ImageURL != nil && strings.TrimSpace(p.ImageURL.URL) != "" {
+					urlSum := sha256.Sum256([]byte(strings.TrimSpace(p.ImageURL.URL)))
+					normParts = append(normParts, canonPart{
+						Type: "image_url",
+						URL:  hex.EncodeToString(urlSum[:]),
+					})
+				}
+			default:
+				txt := p.Text
+				if role == "assistant" {
+					txt = StripThinkBlocks(txt)
+				}
+				txt = strings.TrimSpace(txt)
+				if txt != "" {
+					normParts = append(normParts, canonPart{
+						Type: "text",
+						Text: txt,
+					})
+				}
+			}
+		}
+	} else if raw := strings.TrimSpace(string(msg.Content)); raw != "" && raw != "null" {
+		normParts = append(normParts, canonPart{Type: "text", Text: raw})
+	}
+
+	var normCalls []canonToolCall
+	for _, tc := range msg.ToolCalls {
+		normCalls = append(normCalls, canonToolCall{
+			Name:      strings.TrimSpace(tc.Function.Name),
+			Arguments: normalizeJSONString(tc.Function.Arguments),
+		})
+	}
+
+	cm := canonMsg{
+		Role:       role,
+		Name:       strings.TrimSpace(msg.Name),
+		ToolCallID: strings.TrimSpace(msg.ToolCallID),
+		Parts:      normParts,
+		ToolCalls:  normCalls,
+	}
+	b, _ := json.Marshal(cm)
+	return string(b)
+}
+
+// StripThinkBlocks removes `<think>...</think>` blocks commonly prepended to assistant replies.
+func StripThinkBlocks(s string) string {
+	cur := s
+	for {
+		trimmed := strings.TrimSpace(cur)
+		if !strings.HasPrefix(trimmed, "<think>") {
+			break
+		}
+		endIdx := strings.Index(trimmed, "</think>")
+		if endIdx < 0 {
+			break
+		}
+		cur = trimmed[endIdx+len("</think>"):]
+	}
+	return strings.TrimSpace(cur)
+}
+
+func compactJSONRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var parsed interface{}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return json.RawMessage(trimmed)
+	}
+	b, err := json.Marshal(parsed)
+	if err != nil {
+		return json.RawMessage(trimmed)
+	}
+	return json.RawMessage(b)
+}
+
+func normalizeJSONString(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "{}"
+	}
+	var parsed interface{}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(parsed)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
