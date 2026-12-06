@@ -249,8 +249,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>会话与分叉检查点</h2>
-                <p class="muted">按父子分叉关系自动归组，支持一键释放内存或清理</p>
+                <h2>会话与检查点</h2>
+                <p id="sessionsSummary" class="muted">按对话归组，点击检查点折叠栏可查看全部检查点</p>
               </div>
               <div class="card-actions">
                 <input id="sessionSearch" class="input input-sm" type="search" placeholder="搜索 Session ID / 模型 / Key...">
@@ -258,24 +258,8 @@
                 <button id="btnClearSessions" class="btn btn-danger btn-sm" type="button">清空会话</button>
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="responsive-table">
-                <thead>
-                  <tr>
-                    <th>状态 / 角色</th>
-                    <th>Session ID</th>
-                    <th>模型 &amp; 模式</th>
-                    <th class="num">轮次 / 消息 / 复用</th>
-                    <th class="num">总 Token</th>
-                    <th class="num">输入 (缓存)</th>
-                    <th class="num">最后活跃</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="sessionsBody">
-                  <tr><td colspan="8" class="empty">暂无会话记录</td></tr>
-                </tbody>
-              </table>
+            <div id="sessionsList" class="sess-list">
+              <div class="empty">暂无会话记录</div>
             </div>
           </div>
         </section>

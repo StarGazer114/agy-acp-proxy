@@ -875,18 +875,143 @@ th.num, td.num {
   word-break: break-all;
 }
 
-/* Session Branch Indentation */
-.sess-branch-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--muted);
-  font-family: var(--font-mono);
+/* Session Lineage Cards & Collapsible Checkpoints */
+.sess-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-tr.sess-child td:first-child {
-  padding-left: 24px;
+.sess-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.sess-main {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sess-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.sess-head-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sess-id-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.sess-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.sess-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sess-metric span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.sess-metric strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ckpt-collapse {
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.ckpt-summary {
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 16px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  color: var(--text-2);
+  transition: background-color 0.12s ease;
+}
+
+.ckpt-summary::-webkit-details-marker { display: none; }
+.ckpt-summary:hover { background: var(--surface-hover); color: var(--text); }
+
+.ckpt-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ckpt-chevron {
+  color: var(--muted);
+  display: inline-flex;
+  transition: transform 0.16s ease;
+}
+
+.ckpt-collapse[open] .ckpt-chevron {
+  transform: rotate(180deg);
+}
+
+.ckpt-list {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+
+.ckpt-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.2fr) auto auto auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  background: var(--bg);
+}
+
+.ckpt-row:last-child { border-bottom: none; }
+
+@media (max-width: 720px) {
+  .sess-main { padding: 12px; }
+  .sess-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ckpt-summary { padding: 10px 12px; min-height: 42px; }
+  .ckpt-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 6px;
+    padding: 10px 12px;
+  }
 }
 
 /* Badges */

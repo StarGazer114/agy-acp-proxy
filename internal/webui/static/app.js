@@ -16,6 +16,7 @@
   let savedConfigSnapshot = "";
   let apiKeyConfigured = true;
   let timeFilter = { mode: "24h", startDate: "", endDate: "" };
+  const expandedSessionGroups = new Set();
 
   const $ = (id) => document.getElementById(id);
 
@@ -623,77 +624,190 @@
     }).join("");
   }
 
-  // Group child sessions right below their parent checkpoint for clear lineage visibility
-  function orderSessionsByLineage(sessions) {
+  // Group sessions into conversation lineages (union-find via parent_session_id).
+  // Each lineage displays ONE primary conversation card + a collapsible "已创建 X 个检查点" drawer.
+  function groupSessionsByConversation(sessions) {
     const byId = new Map(sessions.map((s) => [s.session_id, s]));
-    const children = new Map();
-    const roots = [];
-    for (const s of sessions) {
-      if (s.parent_session_id && byId.has(s.parent_session_id)) {
-        if (!children.has(s.parent_session_id)) children.set(s.parent_session_id, []);
-        children.get(s.parent_session_id).push(s);
-      } else {
-        roots.push(s);
+    const parentOf = new Map();
+    const findRoot = (id) => {
+      let cur = id;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        const rec = byId.get(cur);
+        if (!rec || !rec.parent_session_id || !byId.has(rec.parent_session_id)) break;
+        cur = rec.parent_session_id;
       }
-    }
-    const ordered = [];
-    const visited = new Set();
-    const walk = (s, depth) => {
-      if (visited.has(s.session_id)) return;
-      visited.add(s.session_id);
-      ordered.push({ s, depth });
-      for (const ch of children.get(s.session_id) || []) walk(ch, depth + 1);
+      return cur;
     };
-    for (const r of roots) walk(r, 0);
-    for (const s of sessions) walk(s, 0);
-    return ordered;
+
+    for (const s of sessions) {
+      const rootId = findRoot(s.session_id);
+      if (!parentOf.has(rootId)) parentOf.set(rootId, []);
+      parentOf.get(rootId).push(s);
+    }
+
+    const groups = [];
+    for (const [rootId, members] of parentOf.entries()) {
+      // Pick the most recent active (preferring non-checkpoint / open) session as the primary display session
+      const sorted = members.slice().sort((a, b) => {
+        if (Boolean(a.is_checkpoint) !== Boolean(b.is_checkpoint)) {
+          return a.is_checkpoint ? 1 : -1;
+        }
+        const ta = new Date(a.last_used_at || 0).getTime();
+        const tb = new Date(b.last_used_at || 0).getTime();
+        if (tb !== ta) return tb - ta;
+        return (b.message_count || 0) - (a.message_count || 0);
+      });
+      const primary = sorted[0];
+      const checkpoints = sorted.slice(1).sort((a, b) => {
+        if ((b.message_count || 0) !== (a.message_count || 0)) {
+          return (b.message_count || 0) - (a.message_count || 0);
+        }
+        return new Date(b.last_used_at || 0).getTime() - new Date(a.last_used_at || 0).getTime();
+      });
+
+      // Aggregate totals across the whole conversation lineage
+      const agg = {
+        turn_count: 0,
+        hit_count: 0,
+        total_tokens: 0,
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        open_count: 0,
+        latest_used_at: primary.last_used_at,
+      };
+      for (const m of members) {
+        const tk = m.tokens || {};
+        agg.turn_count += Number(m.turn_count || 0);
+        agg.hit_count += Number(m.hit_count || 0);
+        agg.total_tokens += Number(tk.total_tokens || 0);
+        agg.prompt_tokens += Number(tk.prompt_tokens || 0);
+        agg.cached_tokens += Number(tk.cached_tokens || 0);
+        if (m.open_in_acp) agg.open_count += 1;
+        if (new Date(m.last_used_at || 0).getTime() > new Date(agg.latest_used_at || 0).getTime()) {
+          agg.latest_used_at = m.last_used_at;
+        }
+      }
+
+      groups.push({ rootId, primary, checkpoints, members, agg });
+    }
+
+    groups.sort((a, b) => new Date(b.agg.latest_used_at || 0).getTime() - new Date(a.agg.latest_used_at || 0).getTime());
+    return groups;
   }
 
   function renderSessionsTable(sessions) {
+    const allGroups = groupSessionsByConversation(sessions);
+    if ($("navSessCount")) $("navSessCount").textContent = String(allGroups.length);
+
     const q = ($("sessionSearch").value || "").trim().toLowerCase();
-    const filtered = sessions.filter((s) => {
+    const groups = allGroups.filter((g) => {
       if (!q) return true;
-      return (s.session_id || "").toLowerCase().includes(q) ||
+      return g.members.some((s) =>
+        (s.session_id || "").toLowerCase().includes(q) ||
         (s.model_id || "").toLowerCase().includes(q) ||
-        (s.explicit_key || "").toLowerCase().includes(q);
+        (s.explicit_key || "").toLowerCase().includes(q)
+      );
     });
-    const tbody = $("sessionsBody");
-    if (!filtered.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty">没有匹配的会话</td></tr>';
+
+    const summaryEl = $("sessionsSummary");
+    if (summaryEl) {
+      const totalCkpts = allGroups.reduce((acc, g) => acc + g.checkpoints.length, 0);
+      summaryEl.textContent = `共 ${allGroups.length} 个对话（含 ${totalCkpts} 个检查点/历史分支）`;
+    }
+
+    const list = $("sessionsList");
+    if (!groups.length) {
+      list.innerHTML = '<div class="empty">没有匹配的会话</div>';
       return;
     }
-    const ordered = orderSessionsByLineage(filtered);
-    tbody.innerHTML = ordered.map(({ s, depth }) => {
-      const tk = s.tokens || {};
+
+    list.innerHTML = groups.map((g) => {
+      const s = g.primary;
       const stateBadge = s.open_in_acp
         ? '<span class="badge badge-ok">热会话</span>'
         : '<span class="badge badge-info">可恢复</span>';
-      const roleBadge = s.is_checkpoint
-        ? ' <span class="badge badge-purple">检查点</span>'
-        : (depth > 0 ? ' <span class="sess-branch-tag">↳ 分支</span>' : "");
       const closeBtn = s.open_in_acp
-        ? `<button class="btn btn-secondary btn-xs" data-close-sid="${esc(s.session_id)}" type="button">释放</button>`
+        ? `<button class="btn btn-secondary btn-xs" data-close-sid="${esc(s.session_id)}" type="button">释放内存</button>`
         : "";
-      return `<tr class="${depth > 0 ? "sess-child" : ""}">
-        <td data-label="状态 / 角色"><div>${stateBadge}${roleBadge}</div></td>
-        <td data-label="Session ID">
-          <div class="mono" title="${esc(s.session_id)}">
-            ${esc(shortId(s.session_id))}
-            <button class="btn btn-secondary btn-xs" data-copy-text="${esc(s.session_id)}" type="button">复制</button>
+      const isOpen = expandedSessionGroups.has(g.rootId);
+
+      const ckptSection = g.checkpoints.length > 0 ? `
+        <details class="ckpt-collapse" data-group-id="${esc(g.rootId)}"${isOpen ? " open" : ""}>
+          <summary class="ckpt-summary">
+            <span class="ckpt-summary-left">
+              <span class="badge badge-purple">已创建 ${g.checkpoints.length} 个检查点</span>
+              <span class="muted">点击查看该对话的所有检查点与分叉记录</span>
+            </span>
+            <span class="ckpt-chevron" aria-hidden="true">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </summary>
+          <div class="ckpt-list">
+            ${g.checkpoints.map((c) => {
+              const cTk = c.tokens || {};
+              const cState = c.open_in_acp
+                ? '<span class="badge badge-ok">热</span>'
+                : '<span class="badge badge-muted">休眠</span>';
+              const cRole = c.is_checkpoint
+                ? '<span class="badge badge-purple">检查点</span>'
+                : '<span class="badge badge-info">历史分支</span>';
+              const cClose = c.open_in_acp
+                ? `<button class="btn btn-secondary btn-xs" data-close-sid="${esc(c.session_id)}" type="button">释放</button>`
+                : "";
+              return `<div class="ckpt-row">
+                <div>${cRole} ${cState}</div>
+                <div class="mono" title="${esc(c.session_id)}">
+                  ${esc(shortId(c.session_id))}
+                  <button class="btn btn-secondary btn-xs" data-copy-text="${esc(c.session_id)}" type="button">复制</button>
+                </div>
+                <span class="mono muted">${fmtNum(c.message_count)} 条消息</span>
+                <span class="mono">Token ${fmtNum(cTk.total_tokens)}</span>
+                <span class="mono muted">${esc(fmtDateTime(c.last_used_at))}</span>
+                <div class="btn-group">${cClose}<button class="btn btn-danger-outline btn-xs" data-del-sid="${esc(c.session_id)}" type="button">删除</button></div>
+              </div>`;
+            }).join("")}
           </div>
-          ${s.explicit_key ? `<div class="sub-cell">key: ${esc(s.explicit_key)}</div>` : ""}
-        </td>
-        <td data-label="模型 & 模式">
-          <div class="mono">${esc(s.model_id || "-")}</div>
-          <div class="sub-cell">${esc(s.mode)}</div>
-        </td>
-        <td data-label="轮次 / 消息 / 复用" class="num">${fmtNum(s.turn_count)} / ${fmtNum(s.message_count)} / ${fmtNum(s.hit_count)}</td>
-        <td data-label="总 Token" class="num"><strong>${fmtNum(tk.total_tokens)}</strong></td>
-        <td data-label="输入 (缓存)" class="num">${fmtNum(tk.prompt_tokens)} <div class="sub-cell text-green">${fmtNum(tk.cached_tokens)} (${fmtPct(tk.cached_tokens, tk.prompt_tokens)})</div></td>
-        <td data-label="最后活跃" class="mono">${esc(fmtDateTime(s.last_used_at))}</td>
-        <td data-label="操作"><div class="btn-group">${closeBtn}<button class="btn btn-danger-outline btn-xs" data-del-sid="${esc(s.session_id)}" type="button">删除</button></div></td>
-      </tr>`;
+        </details>` : "";
+
+      return `<div class="sess-card">
+        <div class="sess-main">
+          <div class="sess-head">
+            <div class="sess-head-left">
+              ${stateBadge}
+              <span class="sess-id-inline mono" title="${esc(s.session_id)}">
+                <strong>${esc(shortId(s.session_id))}</strong>
+                <button class="btn btn-secondary btn-xs" data-copy-text="${esc(s.session_id)}" type="button">复制</button>
+              </span>
+              <span class="badge badge-muted">${esc(s.model_id || "-")}</span>
+              <span class="badge badge-muted">${esc(s.mode || "gateway")}</span>
+              ${s.explicit_key ? `<span class="sub-cell mono">key: ${esc(s.explicit_key)}</span>` : ""}
+            </div>
+            <div class="btn-group">
+              ${closeBtn}
+              <button class="btn btn-danger-outline btn-xs" data-del-sid="${esc(s.session_id)}" type="button">删除</button>
+            </div>
+          </div>
+          <div class="sess-metrics">
+            <div class="sess-metric"><span>轮次 / 消息 / 复用</span><strong>${fmtNum(g.agg.turn_count)} 轮 · ${fmtNum(s.message_count)} 条 · ${fmtNum(g.agg.hit_count)} 次</strong></div>
+            <div class="sess-metric"><span>累计总 Token</span><strong>${fmtNum(g.agg.total_tokens)}</strong></div>
+            <div class="sess-metric"><span>缓存读取 / 输入</span><strong class="text-green">${fmtNum(g.agg.cached_tokens)} <span class="sub-cell">(${fmtPct(g.agg.cached_tokens, g.agg.prompt_tokens)})</span></strong></div>
+            <div class="sess-metric"><span>最后活跃</span><strong>${esc(fmtDateTime(g.agg.latest_used_at))}</strong></div>
+          </div>
+        </div>
+        ${ckptSection}
+      </div>`;
     }).join("");
+
+    list.querySelectorAll("details.ckpt-collapse").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const gid = det.getAttribute("data-group-id");
+        if (!gid) return;
+        if (det.open) expandedSessionGroups.add(gid);
+        else expandedSessionGroups.delete(gid);
+      });
+    });
   }
 
   function renderModelsTab(models, modelStats) {
