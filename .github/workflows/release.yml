@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Go vet & tests
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+
+      - name: Build cross-platform archives
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            stage="dist/stage-${goos}-${goarch}"
+            mkdir -p "$stage"
+            bin="agy-acp-proxy"
+            if [ "$goos" = "windows" ]; then
+              bin="agy-acp-proxy.exe"
+            fi
+
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "${stage}/${bin}" ./cmd/agy-acp-proxy
+
+            cp LICENSE README.md README_EN.md config.example.json "${stage}/"
+
+            archive_base="agy-acp-proxy-${TAG}-${goos}-${goarch}"
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage" && zip -q -r "../${archive_base}.zip" .)
+            else
+              tar -C "$stage" -czf "dist/${archive_base}.tar.gz" .
+            fi
+            rm -rf "$stage"
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+              --title "agy-acp-proxy ${TAG}" \
+              --generate-notes
+          fi

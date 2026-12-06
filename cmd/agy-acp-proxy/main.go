@@ -57,6 +57,7 @@ func main() {
 		cfg.RecentRequestsLimit,
 		cfg.Debug,
 	)
+	sessionMgr.SetForkCheckpoints(cfg.ForkCheckpoints)
 
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	sessionMgr.StartJanitor(janitorCtx, time.Duration(cfg.JanitorIntervalSeconds)*time.Second)

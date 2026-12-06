@@ -96,6 +96,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("/api/auth/api-key", s.handleAuthAPIKey)
 	s.mux.HandleFunc("/api/dashboard", s.handleDashboard)
 	s.mux.HandleFunc("/api/quota", s.handleQuota)
 	s.mux.HandleFunc("/api/sessions/close", s.handleSessionClose)
@@ -473,13 +474,87 @@ func (s *Server) handleStatsReset(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func redactConfigForWebUI(cfg config.Config) config.Config {
+	cfg.APIKey = ""
+	return cfg
+}
+
+func (s *Server) handleAuthAPIKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	var body struct {
+		OldAPIKey     string `json:"old_api_key"`
+		NewAPIKey     string `json:"new_api_key"`
+		ConfirmAPIKey string `json:"confirm_api_key,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err), "invalid_request_error", "invalid_json")
+		return
+	}
+
+	oldKey := strings.TrimSpace(body.OldAPIKey)
+	newKey := strings.TrimSpace(body.NewAPIKey)
+	confirmKey := strings.TrimSpace(body.ConfirmAPIKey)
+
+	if newKey == "" {
+		writeOpenAIError(w, http.StatusBadRequest, "新 API Key 不能为空", "invalid_request_error", "missing_new_api_key")
+		return
+	}
+	if confirmKey != "" && confirmKey != newKey {
+		writeOpenAIError(w, http.StatusBadRequest, "两次输入的新 API Key 不一致", "invalid_request_error", "api_key_mismatch")
+		return
+	}
+
+	cur := s.getConfig()
+	if cur.APIKey != "" {
+		if oldKey == "" {
+			writeOpenAIError(w, http.StatusBadRequest, "请输入旧 API Key", "invalid_request_error", "missing_old_api_key")
+			return
+		}
+		if !constantTimeMatch(oldKey, cur.APIKey) {
+			writeOpenAIError(w, http.StatusBadRequest, "旧 API Key 不正确", "invalid_request_error", "invalid_old_api_key")
+			return
+		}
+		if constantTimeMatch(newKey, cur.APIKey) {
+			writeOpenAIError(w, http.StatusBadRequest, "新 API Key 不能与旧 API Key 相同", "invalid_request_error", "same_api_key")
+			return
+		}
+	}
+
+	updated := cur
+	updated.APIKey = newKey
+	updated.Normalize()
+	if err := updated.Validate(); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_config")
+		return
+	}
+	if err := config.Save(updated.ConfigFilePath, updated); err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save config: %v", err), "server_error", "save_config_failed")
+		return
+	}
+
+	s.cfgMu.Lock()
+	s.cfg = updated
+	s.cfgMu.Unlock()
+
+	setAuthCookie(w, r, updated.APIKey)
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"updated":            true,
+		"api_key_configured": updated.APIKey != "",
+	})
+}
+
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.getConfig()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"config_path": cfg.ConfigFilePath,
-			"config":      cfg,
+			"config_path":        cfg.ConfigFilePath,
+			"api_key_configured": cfg.APIKey != "",
+			"config":             redactConfigForWebUI(cfg),
 		})
 
 	case http.MethodPut:
@@ -489,6 +564,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid config JSON: %v", err), "invalid_request_error", "invalid_json")
 			return
 		}
+		// Never allow PUT /api/config to overwrite or clear api_key; use POST /api/auth/api-key instead.
+		updated.APIKey = cur.APIKey
 		updated.ConfigFilePath = cur.ConfigFilePath
 		updated.Normalize()
 		if err := updated.Validate(); err != nil {
@@ -504,12 +581,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.cfg = updated
 		s.cfgMu.Unlock()
 
-		if updated.APIKey != "" && updated.APIKey != cur.APIKey {
-			setAuthCookie(w, r, updated.APIKey)
-		} else if updated.APIKey == "" && cur.APIKey != "" {
-			clearAuthCookie(w)
-		}
-
 		s.sessionMgr.UpdateRuntimeConfig(
 			updated.MaxOpenSessions,
 			time.Duration(updated.IdleCloseTTLSeconds)*time.Second,
@@ -517,6 +588,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			updated.RecentRequestsLimit,
 			updated.Debug,
 		)
+		s.sessionMgr.SetForkCheckpoints(updated.ForkCheckpoints)
 
 		restartRequired := updated.ListenAddr != cur.ListenAddr ||
 			updated.AgyBin != cur.AgyBin ||
@@ -526,10 +598,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			updated.SessionStorePath != cur.SessionStorePath
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"saved":            true,
-			"config_path":      updated.ConfigFilePath,
-			"restart_required": restartRequired,
-			"config":           updated,
+			"saved":              true,
+			"config_path":        updated.ConfigFilePath,
+			"api_key_configured": updated.APIKey != "",
+			"restart_required":   restartRequired,
+			"config":             redactConfigForWebUI(updated),
 		})
 
 	default:

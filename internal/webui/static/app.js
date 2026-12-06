@@ -1,22 +1,13 @@
 (function () {
-  const LS_KEY = "agy_acp_api_key";
+  // Remove any legacy plaintext API key previously cached in localStorage.
+  try { localStorage.removeItem("agy_acp_api_key"); } catch (_) {}
+
   let timerId = null;
   let lastDashboard = null;
   let configLoaded = false;
+  let apiKeyConfigured = true;
 
   const $ = (id) => document.getElementById(id);
-
-  function getApiKey() {
-    return localStorage.getItem(LS_KEY) || "";
-  }
-
-  function setApiKey(v) {
-    if (v) {
-      localStorage.setItem(LS_KEY, v);
-    } else {
-      localStorage.removeItem(LS_KEY);
-    }
-  }
 
   function showToast(msg, isError) {
     const el = $("toast");
@@ -97,10 +88,6 @@
 
   async function apiFetch(path, options) {
     const opts = Object.assign({ headers: {}, credentials: "same-origin" }, options || {});
-    const key = getApiKey();
-    if (key) {
-      opts.headers["Authorization"] = "Bearer " + key;
-    }
     const resp = await fetch(path, opts);
     if (resp.status === 401) {
       window.location.href = "./login";
@@ -116,6 +103,7 @@
 
   function cacheBadge(status) {
     if (status === "HIT") return '<span class="badge badge-ok">HIT</span>';
+    if (status === "FORKED") return '<span class="badge badge-purple">FORKED</span>';
     if (status === "RESUMED") return '<span class="badge badge-info">RESUMED</span>';
     return '<span class="badge badge-warn">MISS</span>';
   }
@@ -376,9 +364,9 @@
     $("kpiUncachedTokens").textContent = fmtNum(tokens.uncached_input_tokens);
     $("kpiReasoningSub").textContent = `思考推理 ${fmtNum(tokens.reasoning_tokens)} · 写入缓存 ${fmtNum(tokens.cached_write_tokens)}`;
 
-    const reused = Number(stats.cache_hits || 0) + Number(stats.cache_resumes || 0);
+    const reused = Number(stats.cache_hits || 0) + Number(stats.cache_forks || 0) + Number(stats.cache_resumes || 0);
     $("kpiSessionHitRate").textContent = fmtPct(reused, stats.total_requests);
-    $("kpiSessionHitSub").textContent = `HIT ${stats.cache_hits || 0} · RESUMED ${stats.cache_resumes || 0} · MISS ${stats.cache_misses || 0} · ERR ${stats.errors || 0}`;
+    $("kpiSessionHitSub").textContent = `HIT ${stats.cache_hits || 0} · FORKED ${stats.cache_forks || 0} · RESUMED ${stats.cache_resumes || 0} · MISS ${stats.cache_misses || 0} · ERR ${stats.errors || 0}`;
 
     $("kpiSessionsPool").textContent = `${stats.open_sessions || 0} / ${stats.tracked_sessions || 0}`;
     $("kpiSessionsSub").textContent = `热会话 / 持久化可恢复 (${stats.session_store_path || "./sessions.json"})`;
@@ -422,16 +410,16 @@
     tbody.innerHTML = list.map((m) => {
       const tk = m.tokens || {};
       const avgMs = m.requests > 0 ? Math.round(m.total_latency_ms / m.requests) : 0;
-      const reused = Number(m.cache_hits || 0) + Number(m.cache_resumes || 0);
+      const reused = Number(m.cache_hits || 0) + Number(m.cache_forks || 0) + Number(m.cache_resumes || 0);
       return `<tr>
-        <td><span class="mono">${esc(m.model_id)}</span></td>
-        <td class="num">${fmtNum(m.requests)}${m.errors ? ` <span class="badge badge-danger">${m.errors} err</span>` : ""}</td>
-        <td class="num">${fmtNum(reused)} <span class="sub-cell">(${fmtPct(reused, m.requests)})</span></td>
-        <td class="num">${fmtNum(tk.prompt_tokens)}</td>
-        <td class="num accent-emerald">${fmtNum(tk.cached_tokens)} <span class="sub-cell">(${fmtPct(tk.cached_tokens, tk.prompt_tokens)})</span></td>
-        <td class="num">${fmtNum(tk.completion_tokens)} <span class="sub-cell">(思 ${fmtNum(tk.reasoning_tokens)})</span></td>
-        <td class="num"><strong>${fmtNum(tk.total_tokens)}</strong></td>
-        <td class="num">${fmtNum(avgMs)} ms</td>
+        <td data-label="模型 ID"><span class="mono">${esc(m.model_id)}</span></td>
+        <td data-label="请求数" class="num">${fmtNum(m.requests)}${m.errors ? ` <span class="badge badge-danger">${m.errors} err</span>` : ""}</td>
+        <td data-label="会话复用" class="num">${fmtNum(reused)} <span class="sub-cell">(${fmtPct(reused, m.requests)})</span></td>
+        <td data-label="输入 Token" class="num">${fmtNum(tk.prompt_tokens)}</td>
+        <td data-label="缓存命中" class="num accent-emerald">${fmtNum(tk.cached_tokens)} <span class="sub-cell">(${fmtPct(tk.cached_tokens, tk.prompt_tokens)})</span></td>
+        <td data-label="输出 / 思考" class="num">${fmtNum(tk.completion_tokens)} <span class="sub-cell">(思 ${fmtNum(tk.reasoning_tokens)})</span></td>
+        <td data-label="总 Token" class="num"><strong>${fmtNum(tk.total_tokens)}</strong></td>
+        <td data-label="平均耗时" class="num">${fmtNum(avgMs)} ms</td>
       </tr>`;
     }).join("");
   }
@@ -448,16 +436,16 @@
         ? `<span class="badge badge-danger" title="${esc(r.error)}">错误</span>`
         : `<span class="badge badge-ok">${esc(r.finish_reason || "stop")}</span>`;
       return `<tr>
-        <td class="mono">${esc(fmtShortTime(r.timestamp))}</td>
-        <td><span class="mono" title="${esc(r.session_id)}">${esc(shortId(r.session_id))}</span></td>
-        <td class="mono">${esc(r.model_id || "-")}</td>
-        <td><span class="badge badge-muted">${esc(r.mode)}</span></td>
-        <td>${cacheBadge(r.cache_status)}</td>
-        <td class="num">${r.matched_messages}/${r.total_messages}</td>
-        <td>${r.stream ? "SSE" : "JSON"}</td>
-        <td class="num">${fmtNum(tk.cached_tokens)} / <strong>${fmtNum(tk.total_tokens)}</strong></td>
-        <td class="num">${fmtNum(r.latency_ms)} ms</td>
-        <td>${statusCell}</td>
+        <td data-label="时间" class="mono">${esc(fmtShortTime(r.timestamp))}</td>
+        <td data-label="会话 ID"><span class="mono" title="${esc(r.session_id)}">${esc(shortId(r.session_id))}</span></td>
+        <td data-label="模型" class="mono">${esc(r.model_id || "-")}</td>
+        <td data-label="模式"><span class="badge badge-muted">${esc(r.mode)}</span></td>
+        <td data-label="缓存状态">${cacheBadge(r.cache_status)}</td>
+        <td data-label="前缀匹配" class="num">${r.matched_messages}/${r.total_messages}</td>
+        <td data-label="格式">${r.stream ? "SSE" : "JSON"}</td>
+        <td data-label="Token (缓存/总计)" class="num">${fmtNum(tk.cached_tokens)} / <strong>${fmtNum(tk.total_tokens)}</strong></td>
+        <td data-label="耗时" class="num">${fmtNum(r.latency_ms)} ms</td>
+        <td data-label="结果">${statusCell}</td>
       </tr>`;
     }).join("");
   }
@@ -483,29 +471,36 @@
       const stateBadge = s.open_in_acp
         ? '<span class="badge badge-ok">热会话 Open</span>'
         : '<span class="badge badge-info">休眠可恢复</span>';
+      const checkpointBadge = s.is_checkpoint
+        ? ' <span class="badge badge-purple" title="保留用于刷新/重写分叉">检查点</span>'
+        : "";
       const closeBtn = s.open_in_acp
         ? `<button class="btn btn-secondary btn-xs" data-close-sid="${esc(s.session_id)}" type="button">释放内存</button>`
         : "";
       return `<tr>
-        <td>${stateBadge}</td>
-        <td>
-          <div class="mono" title="${esc(s.session_id)}">
-            ${esc(shortId(s.session_id))}
-            <button class="btn btn-secondary btn-xs" data-copy-text="${esc(s.session_id)}" type="button">复制</button>
+        <td data-label="状态"><div>${stateBadge}${checkpointBadge}</div></td>
+        <td data-label="Session ID">
+          <div>
+            <div class="mono" title="${esc(s.session_id)}">
+              ${esc(shortId(s.session_id))}
+              <button class="btn btn-secondary btn-xs" data-copy-text="${esc(s.session_id)}" type="button">复制</button>
+            </div>
+            ${s.explicit_key ? `<div class="sub-cell">key: ${esc(s.explicit_key)}</div>` : ""}
           </div>
-          ${s.explicit_key ? `<div class="sub-cell">key: ${esc(s.explicit_key)}</div>` : ""}
         </td>
-        <td>
-          <div class="mono">${esc(s.model_id || "-")}</div>
-          <div class="sub-cell">${esc(s.mode)} · ${esc(s.cwd)}</div>
+        <td data-label="模型 & 模式">
+          <div>
+            <div class="mono">${esc(s.model_id || "-")}</div>
+            <div class="sub-cell">${esc(s.mode)} · ${esc(s.cwd)}</div>
+          </div>
         </td>
-        <td class="num">${fmtNum(s.turn_count)} 轮 / ${fmtNum(s.message_count)} 条 / 复用 ${fmtNum(s.hit_count)}</td>
-        <td class="num"><strong>${fmtNum(tk.total_tokens)}</strong></td>
-        <td class="num">${fmtNum(tk.prompt_tokens)} <div class="sub-cell accent-emerald">缓存 ${fmtNum(tk.cached_tokens)} (${fmtPct(tk.cached_tokens, tk.prompt_tokens)})</div></td>
-        <td class="num">${fmtNum(tk.completion_tokens)} <div class="sub-cell">思考 ${fmtNum(tk.reasoning_tokens)}</div></td>
-        <td class="num">${fmtNum(avgMs)} ms</td>
-        <td class="mono">${esc(fmtTime(s.last_used_at))}</td>
-        <td>
+        <td data-label="轮次 / 消息 / 命中" class="num">${fmtNum(s.turn_count)} 轮 / ${fmtNum(s.message_count)} 条 / 复用 ${fmtNum(s.hit_count)}</td>
+        <td data-label="总 Token" class="num"><strong>${fmtNum(tk.total_tokens)}</strong></td>
+        <td data-label="输入 (缓存)" class="num"><div>${fmtNum(tk.prompt_tokens)} <div class="sub-cell accent-emerald">缓存 ${fmtNum(tk.cached_tokens)} (${fmtPct(tk.cached_tokens, tk.prompt_tokens)})</div></div></td>
+        <td data-label="输出 (思考)" class="num"><div>${fmtNum(tk.completion_tokens)} <div class="sub-cell">思考 ${fmtNum(tk.reasoning_tokens)}</div></div></td>
+        <td data-label="平均耗时" class="num">${fmtNum(avgMs)} ms</td>
+        <td data-label="最后活跃" class="mono">${esc(fmtTime(s.last_used_at))}</td>
+        <td data-label="操作">
           <div class="btn-group">
             ${closeBtn}
             <button class="btn btn-danger-outline btn-xs" data-del-sid="${esc(s.session_id)}" type="button">删除</button>
@@ -566,12 +561,12 @@
       const reqs = st ? st.requests : 0;
       const tot = st && st.tokens ? st.tokens.total_tokens : 0;
       return `<tr>
-        <td class="mono"><strong>${esc(r.id)}</strong></td>
-        <td>${esc(r.desc || "-")}</td>
-        <td><span class="badge ${r.badge}">${r.kindLabel}</span></td>
-        <td class="num">${fmtNum(reqs)}</td>
-        <td class="num">${fmtNum(tot)}</td>
-        <td><button class="btn btn-secondary btn-xs" data-copy-text="${esc(r.id)}" type="button">复制 ID</button></td>
+        <td data-label="模型 ID" class="mono"><strong>${esc(r.id)}</strong></td>
+        <td data-label="显示名称 / 映射">${esc(r.desc || "-")}</td>
+        <td data-label="类型"><span class="badge ${r.badge}">${r.kindLabel}</span></td>
+        <td data-label="请求数" class="num">${fmtNum(reqs)}</td>
+        <td data-label="累计 Token" class="num">${fmtNum(tot)}</td>
+        <td data-label="操作"><button class="btn btn-secondary btn-xs" data-copy-text="${esc(r.id)}" type="button">复制 ID</button></td>
       </tr>`;
     }).join("");
   }
@@ -592,11 +587,34 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)`;
   }
 
+  function updateApiKeyStatusUI(configured) {
+    apiKeyConfigured = Boolean(configured);
+    const statusText = $("cfgApiKeyStatus");
+    if (statusText) {
+      statusText.textContent = apiKeyConfigured
+        ? "已配置（受保护，不在页面明文显示）"
+        : "当前未配置 API Key（建议前往设置）";
+    }
+    const badge = $("apiKeyStatusBadge");
+    if (badge) {
+      badge.textContent = apiKeyConfigured ? "已配置（受保护）" : "未配置";
+      badge.className = apiKeyConfigured ? "badge badge-ok" : "badge badge-warn";
+    }
+    const oldGroup = $("oldApiKeyGroup");
+    const oldInput = $("oldApiKeyInput");
+    if (oldGroup && oldInput) {
+      oldGroup.classList.toggle("hidden", !apiKeyConfigured);
+      oldInput.required = apiKeyConfigured;
+      if (!apiKeyConfigured) oldInput.value = "";
+    }
+  }
+
   async function loadConfig() {
     try {
       const res = await apiFetch("/api/config");
       const cfg = res.config || {};
       $("cfgPathLabel").textContent = res.config_path || "./config.json";
+      updateApiKeyStatusUI(Boolean(res.api_key_configured));
       fillConfigForm(cfg);
       configLoaded = true;
     } catch (err) {
@@ -606,7 +624,6 @@ print(resp.choices[0].message.content)`;
 
   function fillConfigForm(cfg) {
     $("cfg_listen_addr").value = cfg.listen_addr || "";
-    $("cfg_api_key").value = cfg.api_key || "";
     $("cfg_cors_allow_origin").value = cfg.cors_allow_origin || "*";
     $("cfg_webui_enabled").checked = cfg.webui_enabled !== false;
     $("cfg_webui_base_path").value = cfg.webui_base_path || "/ui";
@@ -623,6 +640,7 @@ print(resp.choices[0].message.content)`;
     $("cfg_workspace_dir").value = cfg.workspace_dir || "";
     $("cfg_gateway_workspace_dir").value = cfg.gateway_workspace_dir || "/tmp/agy-acp-gateway-workspace";
     $("cfg_session_store_path").value = cfg.session_store_path || "./sessions.json";
+    $("cfg_fork_checkpoints").checked = cfg.fork_checkpoints !== false;
     $("cfg_max_open_sessions").value = cfg.max_open_sessions || 64;
     $("cfg_idle_close_ttl_seconds").value = cfg.idle_close_ttl_seconds || 1800;
     $("cfg_session_persist_ttl_seconds").value = cfg.session_persist_ttl_seconds || 86400;
@@ -653,7 +671,6 @@ print(resp.choices[0].message.content)`;
 
     return {
       listen_addr: $("cfg_listen_addr").value.trim(),
-      api_key: $("cfg_api_key").value.trim(),
       cors_allow_origin: $("cfg_cors_allow_origin").value.trim() || "*",
       webui_enabled: $("cfg_webui_enabled").checked,
       webui_base_path: $("cfg_webui_base_path").value.trim() || "/ui",
@@ -668,6 +685,7 @@ print(resp.choices[0].message.content)`;
       workspace_dir: $("cfg_workspace_dir").value.trim(),
       gateway_workspace_dir: $("cfg_gateway_workspace_dir").value.trim(),
       session_store_path: $("cfg_session_store_path").value.trim(),
+      fork_checkpoints: $("cfg_fork_checkpoints").checked,
       max_open_sessions: parseInt($("cfg_max_open_sessions").value, 10) || 64,
       idle_close_ttl_seconds: parseInt($("cfg_idle_close_ttl_seconds").value, 10) || 1800,
       session_persist_ttl_seconds: parseInt($("cfg_session_persist_ttl_seconds").value, 10) || 86400,
@@ -693,7 +711,8 @@ print(resp.choices[0].message.content)`;
   function updateConfigPreview() {
     try {
       const cfg = collectConfigFromForm();
-      $("cfgJsonPreview").textContent = JSON.stringify(cfg, null, 2);
+      const preview = Object.assign({ api_key: apiKeyConfigured ? "<protected>" : "" }, cfg);
+      $("cfgJsonPreview").textContent = JSON.stringify(preview, null, 2);
     } catch (err) {
       $("cfgJsonPreview").textContent = "// JSON 语法待修正: " + err.message;
     }
@@ -713,10 +732,8 @@ print(resp.choices[0].message.content)`;
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (payload.api_key && !getApiKey()) {
-        setApiKey(payload.api_key);
-      } else if (!payload.api_key && getApiKey()) {
-        setApiKey("");
+      if (typeof res.api_key_configured === "boolean") {
+        updateApiKeyStatusUI(res.api_key_configured);
       }
       fillConfigForm(res.config || payload);
       showToast(res.restart_required
@@ -728,14 +745,69 @@ print(resp.choices[0].message.content)`;
     }
   }
 
-  function openAuthModal() {
-    $("modalApiKeyInput").value = getApiKey();
-    $("authModal").classList.remove("hidden");
-    $("modalApiKeyInput").focus();
+  function switchTab(target) {
+    document.querySelectorAll(".tab").forEach((t) => {
+      t.classList.toggle("active", t.getAttribute("data-tab") === target);
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "tab-" + target);
+    });
+    if ((target === "config" || target === "apikey") && !configLoaded) {
+      loadConfig();
+    }
   }
 
-  function closeAuthModal() {
-    $("authModal").classList.add("hidden");
+  async function submitChangeApiKey(e) {
+    e.preventDefault();
+    const alertEl = $("apiKeyAlert");
+    alertEl.classList.add("hidden");
+
+    const oldKey = $("oldApiKeyInput").value.trim();
+    const newKey = $("newApiKeyInput").value.trim();
+    const confirmKey = $("confirmApiKeyInput").value.trim();
+
+    if (apiKeyConfigured && !oldKey) {
+      alertEl.textContent = "请输入旧 API Key";
+      alertEl.classList.remove("hidden");
+      return;
+    }
+    if (!newKey) {
+      alertEl.textContent = "请输入新 API Key";
+      alertEl.classList.remove("hidden");
+      return;
+    }
+    if (newKey !== confirmKey) {
+      alertEl.textContent = "两次输入的新 API Key 不一致";
+      alertEl.classList.remove("hidden");
+      return;
+    }
+
+    const btn = $("btnChangeApiKey");
+    btn.disabled = true;
+    btn.textContent = "正在修改...";
+    try {
+      const res = await apiFetch("/api/auth/api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          old_api_key: oldKey,
+          new_api_key: newKey,
+          confirm_api_key: confirmKey,
+        }),
+      });
+      $("oldApiKeyInput").value = "";
+      $("newApiKeyInput").value = "";
+      $("confirmApiKeyInput").value = "";
+      updateApiKeyStatusUI(Boolean(res.api_key_configured));
+      updateConfigPreview();
+      showToast("API Key 已修改并即时生效（登录态已自动刷新）");
+    } catch (err) {
+      alertEl.textContent = err.message || "修改 API Key 失败";
+      alertEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "确认修改 API Key";
+    }
   }
 
   function setupAutoRefresh() {
@@ -770,14 +842,7 @@ print(resp.choices[0].message.content)`;
   // Event bindings
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      const target = btn.getAttribute("data-tab");
-      $("tab-" + target).classList.add("active");
-      if (target === "config" && !configLoaded) {
-        loadConfig();
-      }
+      switchTab(btn.getAttribute("data-tab"));
     });
   });
 
@@ -787,21 +852,14 @@ print(resp.choices[0].message.content)`;
     refreshQuota(false);
   });
   $("btnRefreshQuota").addEventListener("click", () => refreshQuota(true));
-  $("btnApiKey").addEventListener("click", openAuthModal);
+  $("btnApiKey").addEventListener("click", () => switchTab("apikey"));
+  $("btnGoApiKeyTab").addEventListener("click", () => switchTab("apikey"));
+  $("apiKeyForm").addEventListener("submit", submitChangeApiKey);
   $("btnLogout").addEventListener("click", async () => {
     try {
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     } catch (_) {}
-    setApiKey("");
     window.location.href = "./login";
-  });
-  $("btnModalCancel").addEventListener("click", closeAuthModal);
-  $("btnModalSave").addEventListener("click", () => {
-    setApiKey($("modalApiKeyInput").value.trim());
-    closeAuthModal();
-    refreshDashboard();
-    refreshQuota(false);
-    if (configLoaded) loadConfig();
   });
 
   $("sessionSearch").addEventListener("input", () => {

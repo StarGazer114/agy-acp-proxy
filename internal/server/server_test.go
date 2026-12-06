@@ -76,16 +76,26 @@ func TestHelperMockACP(t *testing.T) {
 			if uErr := json.Unmarshal(trimmed, &msg); uErr == nil {
 				switch msg.Method {
 				case "initialize":
+					initResult := map[string]interface{}{
+						"protocolVersion": 1,
+						"agentInfo": map[string]string{
+							"name":    "Mock Antigravity ACP",
+							"version": "1.5.12-test",
+						},
+					}
+					if os.Getenv("MOCK_ACP_ENABLE_FORK") == "1" {
+						initResult["agentCapabilities"] = map[string]interface{}{
+							"sessionCapabilities": map[string]interface{}{
+								"resume": map[string]interface{}{},
+								"close":  map[string]interface{}{},
+								"fork":   map[string]interface{}{},
+							},
+						}
+					}
 					writeFrame(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"id":      msg.ID,
-						"result": map[string]interface{}{
-							"protocolVersion": 1,
-							"agentInfo": map[string]string{
-								"name":    "Mock Antigravity ACP",
-								"version": "1.5.12-test",
-							},
-						},
+						"result":  initResult,
 					})
 
 				case "session/new":
@@ -112,6 +122,28 @@ func TestHelperMockACP(t *testing.T) {
 									"options": []map[string]string{
 										{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
 									},
+								},
+							},
+						},
+					})
+
+				case "session/fork":
+					var p acp.SessionForkParams
+					_ = json.Unmarshal(msg.Params, &p)
+					sessionCounter++
+					sid := fmt.Sprintf("mock-fork-%d", sessionCounter)
+					sessionHistory[sid] = append([]string(nil), sessionHistory[p.SessionID]...)
+					appendLog(mockPromptLog{Method: "session/fork", SessionID: sid})
+					writeFrame(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"result": map[string]interface{}{
+							"sessionId": sid,
+							"models": map[string]interface{}{
+								"currentModelId": "gemini-4-hydrogen-low",
+								"availableModels": []map[string]string{
+									{"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+									{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
 								},
 							},
 						},
@@ -969,6 +1001,227 @@ func TestServerQuotaEndpoint(t *testing.T) {
 	if !snap.Available || snap.Account.TierName != "Google AI Pro" || len(snap.Pools) != 1 || snap.Pools[0].RemainingPercent != 80 {
 		t.Fatalf("unexpected /api/quota snapshot: %+v", snap)
 	}
+}
+
+func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "mock_fork.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+	t.Setenv("MOCK_ACP_ENABLE_FORK", "1")
+
+	cfg := config.DefaultConfig()
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+	cfg.GatewayWorkspaceDir = filepath.Join(tmpDir, "gw")
+	cfg.ForkCheckpoints = true
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	mgr.SetForkCheckpoints(true)
+
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	rawStr := func(s string) json.RawMessage {
+		b, _ := json.Marshal(s)
+		return json.RawMessage(b)
+	}
+
+	// Turn 1: MISS -> creates root session S1
+	resp1, hdr1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
+		},
+	}, nil)
+	if hdr1.Get("X-AGY-Cache-Status") != session.CacheStatusMiss {
+		t.Fatalf("turn 1 expected MISS, got %s", hdr1.Get("X-AGY-Cache-Status"))
+	}
+	a1 := *resp1.Choices[0].Message.Content
+
+	// Turn 2: HIT -> forks S1 (S1 becomes checkpoint) into S2
+	resp2, hdr2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
+			{Role: "assistant", Content: rawStr(a1)},
+			{Role: "user", Content: rawStr("Write paragraph 2 about the storm.")},
+		},
+	}, nil)
+	if hdr2.Get("X-AGY-Cache-Status") != session.CacheStatusHit {
+		t.Fatalf("turn 2 expected HIT, got %s", hdr2.Get("X-AGY-Cache-Status"))
+	}
+	sid2 := hdr2.Get("X-AGY-Session-Id")
+	if sid2 == hdr1.Get("X-AGY-Session-Id") {
+		t.Fatalf("turn 2 expected forked session ID different from checkpoint S1")
+	}
+
+	// Turn 2 Regenerate (user clicks refresh on A2): should hit checkpoint S1 with FORKED!
+	resp2Retry, hdr2Retry := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
+			{Role: "assistant", Content: rawStr(a1)},
+			{Role: "user", Content: rawStr("Write paragraph 2 about the storm.")},
+		},
+	}, nil)
+	if hdr2Retry.Get("X-AGY-Cache-Status") != session.CacheStatusForked {
+		t.Fatalf("turn 2 regenerate expected FORKED, got %s", hdr2Retry.Get("X-AGY-Cache-Status"))
+	}
+	if hdr2Retry.Get("X-AGY-Cached-Messages") != "2/3" {
+		t.Fatalf("turn 2 regenerate expected 2/3 cached messages, got %s", hdr2Retry.Get("X-AGY-Cached-Messages"))
+	}
+	a2Retry := *resp2Retry.Choices[0].Message.Content
+
+	// Turn 3 advancing from regenerated A2: HIT, and abandoned sibling S2 should be pruned!
+	_, hdr3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
+			{Role: "assistant", Content: rawStr(a1)},
+			{Role: "user", Content: rawStr("Write paragraph 2 about the storm.")},
+			{Role: "assistant", Content: rawStr(a2Retry)},
+			{Role: "user", Content: rawStr("Now write paragraph 3 about sunrise.")},
+		},
+	}, nil)
+	if hdr3.Get("X-AGY-Cache-Status") != session.CacheStatusHit {
+		t.Fatalf("turn 3 expected HIT, got %s", hdr3.Get("X-AGY-Cache-Status"))
+	}
+	if hdr3.Get("X-AGY-Cached-Messages") != "4/5" {
+		t.Fatalf("turn 3 expected 4/5 cached messages, got %s", hdr3.Get("X-AGY-Cached-Messages"))
+	}
+
+	stats := mgr.Stats()
+	if stats.CacheMisses != 1 || stats.CacheHits != 2 || stats.CacheForks != 1 {
+		t.Fatalf("unexpected stats after fork workflow: %+v", stats)
+	}
+
+	// Verify abandoned sibling sid2 was pruned after turn 3 committed
+	for _, s := range mgr.ListSessions() {
+		if s.SessionID == sid2 {
+			t.Fatalf("expected abandoned sibling %s to be pruned, still present", sid2)
+		}
+	}
+	_ = resp2
+}
+
+func TestAPIKeyRedactionAndRotation(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	cfgPath := filepath.Join(tmpDir, "config.json")
+
+	cfg := config.DefaultConfig()
+	cfg.APIKey = "sk-old-secret-key"
+	cfg.WebUIRequireAPIKey = true
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = cfgPath
+	cfg.WorkspaceDir = tmpDir
+	cfg.GatewayWorkspaceDir = filepath.Join(tmpDir, "gw")
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, _ := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	// 1. Login via /api/auth/login with old key
+	loginResp, err := client.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"api_key":"sk-old-secret-key"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v status=%v", err, loginResp)
+	}
+	_ = loginResp.Body.Close()
+
+	// 2. GET /api/config must redact api_key and report api_key_configured=true
+	cfgResp, err := client.Get(ts.URL + "/api/config")
+	if err != nil || cfgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/config failed: err=%v", err)
+	}
+	rawCfg, _ := io.ReadAll(cfgResp.Body)
+	_ = cfgResp.Body.Close()
+	if strings.Contains(string(rawCfg), "sk-old-secret-key") {
+		t.Fatalf("GET /api/config leaked plaintext api_key: %s", string(rawCfg))
+	}
+	var cfgEnvelope struct {
+		APIKeyConfigured bool          `json:"api_key_configured"`
+		Config           config.Config `json:"config"`
+	}
+	if err := json.Unmarshal(rawCfg, &cfgEnvelope); err != nil {
+		t.Fatalf("decode /api/config: %v", err)
+	}
+	if !cfgEnvelope.APIKeyConfigured || cfgEnvelope.Config.APIKey != "" {
+		t.Fatalf("expected api_key_configured=true and empty redacted api_key, got %+v", cfgEnvelope)
+	}
+
+	// 3. PUT /api/config must ignore any api_key field and keep existing key intact
+	cfgEnvelope.Config.APIKey = "sk-should-be-ignored"
+	putBytes, _ := json.Marshal(cfgEnvelope.Config)
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", bytes.NewReader(putBytes))
+	putResp, err := client.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/config failed: err=%v", err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if strings.Contains(string(putBody), "sk-old-secret-key") || strings.Contains(string(putBody), "sk-should-be-ignored") {
+		t.Fatalf("PUT /api/config leaked api_key: %s", string(putBody))
+	}
+	if srv.getConfig().APIKey != "sk-old-secret-key" {
+		t.Fatalf("PUT /api/config unexpectedly modified api_key")
+	}
+
+	// 4. POST /api/auth/api-key rejects wrong old key
+	badResp, err := client.Post(ts.URL+"/api/auth/api-key", "application/json", strings.NewReader(`{"old_api_key":"wrong","new_api_key":"sk-new-secret-key","confirm_api_key":"sk-new-secret-key"}`))
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong old_api_key, got err=%v status=%d", err, badResp.StatusCode)
+	}
+	_ = badResp.Body.Close()
+
+	// 5. POST /api/auth/api-key succeeds with valid old + new key and refreshes cookie
+	okResp, err := client.Post(ts.URL+"/api/auth/api-key", "application/json", strings.NewReader(`{"old_api_key":"sk-old-secret-key","new_api_key":"sk-new-secret-key","confirm_api_key":"sk-new-secret-key"}`))
+	if err != nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid rotation, got err=%v status=%d", err, okResp.StatusCode)
+	}
+	okBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if strings.Contains(string(okBody), "sk-new-secret-key") {
+		t.Fatalf("POST /api/auth/api-key leaked new api_key: %s", string(okBody))
+	}
+
+	// 6. Browser client with refreshed cookie stays authenticated
+	afterResp, err := client.Get(ts.URL + "/api/config")
+	if err != nil || afterResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected refreshed cookie to stay authenticated, got err=%v status=%d", err, afterResp.StatusCode)
+	}
+	_ = afterResp.Body.Close()
+
+	// 7. Old Bearer key is now rejected (401), new Bearer key is accepted (200)
+	oldBearerReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	oldBearerReq.Header.Set("Authorization", "Bearer sk-old-secret-key")
+	oldBearerResp, err := http.DefaultClient.Do(oldBearerReq)
+	if err != nil || oldBearerResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for old Bearer key, got err=%v status=%d", err, oldBearerResp.StatusCode)
+	}
+	_ = oldBearerResp.Body.Close()
+
+	newBearerReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	newBearerReq.Header.Set("Authorization", "Bearer sk-new-secret-key")
+	newBearerResp, err := http.DefaultClient.Do(newBearerReq)
+	if err != nil || newBearerResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for new Bearer key, got err=%v status=%d", err, newBearerResp.StatusCode)
+	}
+	_ = newBearerResp.Body.Close()
 }
 
 func maxInt(a, b int) int {

@@ -31,9 +31,10 @@ type Client struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	doneCh    chan struct{}
-	connected bool
-	agentInfo AgentInfo
-	catalog   ModelCatalog
+	connected    bool
+	agentInfo    AgentInfo
+	catalog      ModelCatalog
+	supportsFork bool
 
 	pendingMu sync.Mutex
 	pending   map[string]chan RPCMessage
@@ -139,6 +140,7 @@ func (c *Client) startLocked(ctx context.Context) error {
 
 	c.stateMu.Lock()
 	c.agentInfo = initRes.AgentInfo
+	c.supportsFork = detectForkCapability(initRes.AgentCapabilities)
 	c.stateMu.Unlock()
 
 	if c.debug {
@@ -316,6 +318,57 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd, mode string)
 	}
 	var res SessionNewResult
 	if err := c.call(ctx, "session/resume", params, &res); err != nil {
+		return nil, err
+	}
+	c.SetSessionPolicy(res.SessionID, mode)
+	c.stateMu.Lock()
+	c.catalog.UpdateFromSession(&res)
+	c.stateMu.Unlock()
+	return &res, nil
+}
+
+// SupportsFork reports whether the connected ACP server advertised `sessionCapabilities.fork`.
+func (c *Client) SupportsFork() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.supportsFork
+}
+
+func detectForkCapability(caps map[string]interface{}) bool {
+	if len(caps) == 0 {
+		return false
+	}
+	for _, key := range []string{"sessionCapabilities", "session_capabilities"} {
+		raw, ok := caps[key]
+		if !ok || raw == nil {
+			continue
+		}
+		m, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if v, exists := m["fork"]; exists && v != nil {
+			if b, isBool := v.(bool); isBool {
+				return b
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ForkSession calls `session/fork` to branch an existing session (open or closed) into a new session ID.
+func (c *Client) ForkSession(ctx context.Context, sessionID, cwd, mode string) (*SessionNewResult, error) {
+	if err := c.EnsureConnected(ctx); err != nil {
+		return nil, err
+	}
+	params := SessionForkParams{
+		SessionID:  sessionID,
+		Cwd:        cwd,
+		MCPServers: []interface{}{},
+	}
+	var res SessionNewResult
+	if err := c.call(ctx, "session/fork", params, &res); err != nil {
 		return nil, err
 	}
 	c.SetSessionPolicy(res.SessionID, mode)

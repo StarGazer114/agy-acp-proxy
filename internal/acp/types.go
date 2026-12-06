@@ -77,6 +77,13 @@ type SessionResumeParams struct {
 	MCPServers []interface{} `json:"mcpServers"`
 }
 
+// SessionForkParams forks an existing ACP session into a new branch at its current state.
+type SessionForkParams struct {
+	SessionID  string        `json:"sessionId"`
+	Cwd        string        `json:"cwd"`
+	MCPServers []interface{} `json:"mcpServers"`
+}
+
 // ModelInfo describes a model advertised by `agy acp`.
 type ModelInfo struct {
 	ModelID string `json:"modelId"`

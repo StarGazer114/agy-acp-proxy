@@ -19,6 +19,7 @@
   "workspace_dir": "",
   "gateway_workspace_dir": "/tmp/agy-acp-gateway-workspace",
   "session_store_path": "./sessions.json",
+  "fork_checkpoints": true,
   "max_open_sessions": 64,
   "idle_close_ttl_seconds": 1800,
   "session_persist_ttl_seconds": 86400,

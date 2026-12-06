@@ -41,6 +41,7 @@ type Config struct {
 	WorkspaceDir                string            `json:"workspace_dir"`
 	GatewayWorkspaceDir         string            `json:"gateway_workspace_dir"`
 	SessionStorePath            string            `json:"session_store_path"`
+	ForkCheckpoints             bool              `json:"fork_checkpoints"`
 	MaxOpenSessions             int               `json:"max_open_sessions"`
 	IdleCloseTTLSeconds         int               `json:"idle_close_ttl_seconds"`
 	SessionPersistTTLSeconds    int               `json:"session_persist_ttl_seconds"`
@@ -75,6 +76,7 @@ func DefaultConfig() Config {
 		WorkspaceDir:                "",
 		GatewayWorkspaceDir:         DefaultGatewayWorkspace,
 		SessionStorePath:            "./sessions.json",
+		ForkCheckpoints:             true,
 		MaxOpenSessions:             64,
 		IdleCloseTTLSeconds:         1800,
 		SessionPersistTTLSeconds:    86400,
@@ -295,6 +297,11 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("AGY_SESSION_STORE")); v != "" {
 		cfg.SessionStorePath = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGY_FORK_CHECKPOINTS")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.ForkCheckpoints = b
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("AGY_PROMPT_CHUNK_MAX_BYTES")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.PromptChunkMaxBytes = n
@@ -332,6 +339,7 @@ func parseFlags(args []string, cfg *Config) error {
 	fs.StringVar(&cfg.DefaultModel, "default-model", cfg.DefaultModel, "Default model ID when client omits or aliases")
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for agent mode")
 	fs.StringVar(&cfg.SessionStorePath, "session-store", cfg.SessionStorePath, "Path to session cache store JSON")
+	fs.BoolVar(&cfg.ForkCheckpoints, "fork-checkpoints", cfg.ForkCheckpoints, "Keep copy-on-write session/fork checkpoints so regenerations and edits hit prefix cache")
 	fs.IntVar(&cfg.MaxOpenSessions, "max-open-sessions", cfg.MaxOpenSessions, "Maximum concurrent open ACP sessions")
 	fs.IntVar(&cfg.IdleCloseTTLSeconds, "idle-close-ttl", cfg.IdleCloseTTLSeconds, "Idle seconds before calling session/close")
 	fs.IntVar(&cfg.SessionPersistTTLSeconds, "session-persist-ttl", cfg.SessionPersistTTLSeconds, "Seconds to retain persisted session fingerprints")

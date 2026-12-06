@@ -19,7 +19,11 @@ import (
 const (
 	CacheStatusHit     = "HIT"
 	CacheStatusResumed = "RESUMED"
+	CacheStatusForked  = "FORKED"
 	CacheStatusMiss    = "MISS"
+
+	defaultCheckpointDepth    = 3
+	defaultMaxSiblingBranches = 6
 )
 
 // TokenTotals tracks cumulative prompt, cached, completion, and reasoning token usage.
@@ -74,6 +78,7 @@ type ModelUsageStats struct {
 	Requests       int64       `json:"requests"`
 	CacheHits      int64       `json:"cache_hits"`
 	CacheResumes   int64       `json:"cache_resumes"`
+	CacheForks     int64       `json:"cache_forks,omitempty"`
 	CacheMisses    int64       `json:"cache_misses"`
 	Errors         int64       `json:"errors"`
 	Tokens         TokenTotals `json:"tokens"`
@@ -99,22 +104,24 @@ type TurnLogEntry struct {
 
 // SessionRecord stores committed conversation fingerprints and metadata for one ACP session.
 type SessionRecord struct {
-	SessionID      string      `json:"session_id"`
-	ExplicitKey    string      `json:"explicit_key,omitempty"`
-	Mode           string      `json:"mode"`
-	Cwd            string      `json:"cwd"`
-	ModelID        string      `json:"model_id"`
-	SystemPrompt   string      `json:"system_prompt,omitempty"`
-	SystemHash     string      `json:"system_hash"`
-	MsgHashes      []string    `json:"msg_hashes"`
-	OpenInACP      bool        `json:"-"`
-	CreatedAt      time.Time   `json:"created_at"`
-	LastUsedAt     time.Time   `json:"last_used_at"`
-	HitCount       int64       `json:"hit_count"`
-	TurnCount      int64       `json:"turn_count"`
-	Tokens         TokenTotals `json:"tokens"`
-	TotalLatencyMs int64       `json:"total_latency_ms"`
-	LastLatencyMs  int64       `json:"last_latency_ms"`
+	SessionID       string      `json:"session_id"`
+	ParentSessionID string      `json:"parent_session_id,omitempty"`
+	IsCheckpoint    bool        `json:"is_checkpoint,omitempty"`
+	ExplicitKey     string      `json:"explicit_key,omitempty"`
+	Mode            string      `json:"mode"`
+	Cwd             string      `json:"cwd"`
+	ModelID         string      `json:"model_id"`
+	SystemPrompt    string      `json:"system_prompt,omitempty"`
+	SystemHash      string      `json:"system_hash"`
+	MsgHashes       []string    `json:"msg_hashes"`
+	OpenInACP       bool        `json:"-"`
+	CreatedAt       time.Time   `json:"created_at"`
+	LastUsedAt      time.Time   `json:"last_used_at"`
+	HitCount        int64       `json:"hit_count"`
+	TurnCount       int64       `json:"turn_count"`
+	Tokens          TokenTotals `json:"tokens"`
+	TotalLatencyMs  int64       `json:"total_latency_ms"`
+	LastLatencyMs   int64       `json:"last_latency_ms"`
 
 	turnMu   sync.Mutex
 	inFlight bool
@@ -146,6 +153,7 @@ type ManagerStats struct {
 	TotalRequests    int64       `json:"total_requests"`
 	CacheHits        int64       `json:"cache_hits"`
 	CacheResumes     int64       `json:"cache_resumes"`
+	CacheForks       int64       `json:"cache_forks"`
 	CacheMisses      int64       `json:"cache_misses"`
 	Errors           int64       `json:"errors"`
 	OpenSessions     int         `json:"open_sessions"`
@@ -160,6 +168,7 @@ type persistedStore struct {
 	TotalRequests int64                       `json:"total_requests,omitempty"`
 	CacheHits     int64                       `json:"cache_hits,omitempty"`
 	CacheResumes  int64                       `json:"cache_resumes,omitempty"`
+	CacheForks    int64                       `json:"cache_forks,omitempty"`
 	CacheMisses   int64                       `json:"cache_misses,omitempty"`
 	Errors        int64                       `json:"errors,omitempty"`
 	GlobalTokens  TokenTotals                 `json:"global_tokens,omitempty"`
@@ -177,6 +186,7 @@ type Manager struct {
 	idleCloseTTL        time.Duration
 	persistTTL          time.Duration
 	recentRequestsLimit int
+	forkCheckpoints     bool
 	debug               bool
 
 	mu            sync.RWMutex
@@ -215,6 +225,20 @@ func NewManager(
 		return nil, err
 	}
 	return m, nil
+}
+
+// SetForkCheckpoints enables or disables copy-on-write `session/fork` checkpointing.
+func (m *Manager) SetForkCheckpoints(enabled bool) {
+	m.mu.Lock()
+	m.forkCheckpoints = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) isForkCheckpointsEnabled() bool {
+	m.mu.RLock()
+	enabled := m.forkCheckpoints
+	m.mu.RUnlock()
+	return enabled
 }
 
 // UpdateRuntimeConfig hot-reloads session pool and telemetry retention settings.
@@ -337,6 +361,21 @@ func (m *Manager) activateCandidate(
 	requestedModel string,
 	reasoningEffort string,
 ) (*RoutedTurn, error) {
+	effectiveModel := requestedModel
+	if effectiveModel == "" {
+		effectiveModel = s.ModelID
+	}
+
+	if m.isForkCheckpointsEnabled() && m.acpClient.SupportsFork() {
+		turn, err := m.activateViaFork(ctx, s, matchedCount, fp, explicitKey, effectiveModel, reasoningEffort)
+		if err == nil {
+			return turn, nil
+		}
+		if m.debug {
+			log.Printf("[session] fork checkpoint failed for %s (%v); falling back to in-place reuse", s.SessionID, err)
+		}
+	}
+
 	cacheStatus := CacheStatusHit
 	if !s.OpenInACP {
 		if err := m.evictIfNeeded(ctx); err != nil && m.debug {
@@ -357,10 +396,6 @@ func (m *Manager) activateCandidate(
 		cacheStatus = CacheStatusResumed
 	}
 
-	effectiveModel := requestedModel
-	if effectiveModel == "" {
-		effectiveModel = s.ModelID
-	}
 	if err := m.acpClient.ApplyModelAndConfig(ctx, s.SessionID, effectiveModel, reasoningEffort, s.Mode); err != nil {
 		return nil, err
 	}
@@ -384,6 +419,101 @@ func (m *Manager) activateCandidate(
 
 	return &RoutedTurn{
 		Record:        s,
+		Fingerprint:   fp,
+		ExplicitKey:   explicitKey,
+		ModelID:       effectiveModel,
+		CacheStatus:   cacheStatus,
+		MatchedCount:  matchedCount,
+		TotalCount:    len(fp.ConvMessages),
+		DeltaMessages: delta,
+		IsFullReplay:  false,
+	}, nil
+}
+
+func (m *Manager) activateViaFork(
+	ctx context.Context,
+	parent *SessionRecord,
+	matchedCount int,
+	fp *RequestFingerprint,
+	explicitKey string,
+	effectiveModel string,
+	reasoningEffort string,
+) (*RoutedTurn, error) {
+	if err := m.evictIfNeeded(ctx); err != nil && m.debug {
+		log.Printf("[session] eviction warning: %v", err)
+	}
+
+	res, err := m.acpClient.ForkSession(ctx, parent.SessionID, parent.Cwd, parent.Mode)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || strings.TrimSpace(res.SessionID) == "" {
+		return nil, fmt.Errorf("session/fork returned empty sessionId")
+	}
+
+	if err := m.acpClient.ApplyModelAndConfig(ctx, res.SessionID, effectiveModel, reasoningEffort, parent.Mode); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, res.SessionID)
+		cancel()
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	childExplicitKey := explicitKey
+	if childExplicitKey == "" {
+		childExplicitKey = parent.ExplicitKey
+	}
+
+	child := &SessionRecord{
+		SessionID:       res.SessionID,
+		ParentSessionID: parent.SessionID,
+		ExplicitKey:     childExplicitKey,
+		Mode:            parent.Mode,
+		Cwd:             parent.Cwd,
+		ModelID:         effectiveModel,
+		SystemPrompt:    parent.SystemPrompt,
+		SystemHash:      parent.SystemHash,
+		MsgHashes:       append([]string(nil), parent.MsgHashes...),
+		OpenInACP:       true,
+		CreatedAt:       now,
+		LastUsedAt:      now,
+		inFlight:        true,
+	}
+	child.turnMu.Lock()
+
+	m.mu.Lock()
+	cacheStatus := CacheStatusHit
+	if parent.IsCheckpoint {
+		cacheStatus = CacheStatusForked
+	} else if !parent.OpenInACP {
+		cacheStatus = CacheStatusResumed
+	}
+	parent.IsCheckpoint = true
+	parent.inFlight = false
+
+	m.sessions[child.SessionID] = child
+	if childExplicitKey != "" {
+		m.explicitIndex[childExplicitKey] = child.SessionID
+	}
+	m.stats.TotalRequests++
+	switch cacheStatus {
+	case CacheStatusForked:
+		m.stats.CacheForks++
+	case CacheStatusResumed:
+		m.stats.CacheResumes++
+	default:
+		m.stats.CacheHits++
+	}
+	m.mu.Unlock()
+
+	// Release parent checkpoint immediately; future regenerations can fork from it concurrently or sequentially.
+	parent.turnMu.Unlock()
+
+	delta := make([]openai.ChatMessage, len(fp.ConvMessages)-matchedCount)
+	copy(delta, fp.ConvMessages[matchedCount:])
+
+	return &RoutedTurn{
+		Record:        child,
 		Fingerprint:   fp,
 		ExplicitKey:   explicitKey,
 		ModelID:       effectiveModel,
@@ -518,7 +648,7 @@ func (m *Manager) CommitTurnWithUsage(
 	s.TotalLatencyMs += latencyMs
 	s.LastLatencyMs = latencyMs
 	s.Tokens.Add(turnTokens)
-	if turn.CacheStatus == CacheStatusHit || turn.CacheStatus == CacheStatusResumed {
+	if turn.CacheStatus == CacheStatusHit || turn.CacheStatus == CacheStatusResumed || turn.CacheStatus == CacheStatusForked {
 		s.HitCount++
 	}
 	s.inFlight = false
@@ -532,6 +662,8 @@ func (m *Manager) CommitTurnWithUsage(
 		ms.CacheHits++
 	case CacheStatusResumed:
 		ms.CacheResumes++
+	case CacheStatusForked:
+		ms.CacheForks++
 	default:
 		ms.CacheMisses++
 	}
@@ -553,14 +685,105 @@ func (m *Manager) CommitTurnWithUsage(
 		FinishReason:    finishReason,
 	})
 
+	toClose := m.pruneForkLineageLocked(s)
 	snapshot := m.snapshotLocked()
 	m.mu.Unlock()
 
 	s.turnMu.Unlock()
 
+	for _, sid := range toClose {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = m.acpClient.CloseSession(closeCtx, sid)
+		cancel()
+	}
+
 	if err := m.saveSnapshot(snapshot); err != nil && m.debug {
 		log.Printf("[session] persist store failed: %v", err)
 	}
+}
+
+func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
+	if committed == nil || committed.ParentSessionID == "" {
+		return nil
+	}
+	var toClose []string
+	parentID := committed.ParentSessionID
+
+	// 1. Cap sibling branches under the same checkpoint (e.g. many consecutive regenerations).
+	var siblings []*SessionRecord
+	for _, other := range m.sessions {
+		if other.SessionID == committed.SessionID || other.ParentSessionID != parentID || other.inFlight || other.IsCheckpoint {
+			continue
+		}
+		siblings = append(siblings, other)
+	}
+	if len(siblings) >= defaultMaxSiblingBranches {
+		sort.Slice(siblings, func(i, j int) bool {
+			return siblings[i].LastUsedAt.Before(siblings[j].LastUsedAt)
+		})
+		excess := len(siblings) - (defaultMaxSiblingBranches - 1)
+		for i := 0; i < excess; i++ {
+			victim := siblings[i]
+			if victim.OpenInACP {
+				toClose = append(toClose, victim.SessionID)
+				victim.OpenInACP = false
+			}
+			delete(m.sessions, victim.SessionID)
+			if victim.ExplicitKey != "" && m.explicitIndex[victim.ExplicitKey] == victim.SessionID {
+				delete(m.explicitIndex, victim.ExplicitKey)
+			}
+		}
+	}
+
+	// 2. When advancing past a parent that itself had a grandparent, prune abandoned sibling branches of the parent
+	//    and close the grandparent in ACP (keeping it forkable from disk until depth exceeds limit).
+	if parent, ok := m.sessions[parentID]; ok && parent.ParentSessionID != "" {
+		grandParentID := parent.ParentSessionID
+		for sid, other := range m.sessions {
+			if sid == parentID || other.ParentSessionID != grandParentID || other.inFlight {
+				continue
+			}
+			if other.OpenInACP {
+				toClose = append(toClose, sid)
+				other.OpenInACP = false
+			}
+			delete(m.sessions, sid)
+			if other.ExplicitKey != "" && m.explicitIndex[other.ExplicitKey] == sid {
+				delete(m.explicitIndex, other.ExplicitKey)
+			}
+		}
+		if gp, ok := m.sessions[grandParentID]; ok && gp.OpenInACP && !gp.inFlight {
+			gp.OpenInACP = false
+			toClose = append(toClose, gp.SessionID)
+		}
+	}
+
+	// 3. Enforce max ancestor checkpoint depth along the lineage chain.
+	curID := parentID
+	depth := 1
+	visited := map[string]bool{committed.SessionID: true}
+	for curID != "" && !visited[curID] {
+		visited[curID] = true
+		anc, ok := m.sessions[curID]
+		if !ok {
+			break
+		}
+		nextID := anc.ParentSessionID
+		if depth > defaultCheckpointDepth && !anc.inFlight {
+			if anc.OpenInACP {
+				toClose = append(toClose, anc.SessionID)
+				anc.OpenInACP = false
+			}
+			delete(m.sessions, anc.SessionID)
+			if anc.ExplicitKey != "" && m.explicitIndex[anc.ExplicitKey] == anc.SessionID {
+				delete(m.explicitIndex, anc.ExplicitKey)
+			}
+		}
+		depth++
+		curID = nextID
+	}
+
+	return toClose
 }
 
 // AbortTurn releases the session lock after an error without logging telemetry.
@@ -795,20 +1018,22 @@ func (m *Manager) Stats() ManagerStats {
 
 // SessionInfo is a public diagnostic view of a tracked session.
 type SessionInfo struct {
-	SessionID      string      `json:"session_id"`
-	ExplicitKey    string      `json:"explicit_key,omitempty"`
-	Mode           string      `json:"mode"`
-	Cwd            string      `json:"cwd"`
-	ModelID        string      `json:"model_id"`
-	MessageCount   int         `json:"message_count"`
-	OpenInACP      bool        `json:"open_in_acp"`
-	HitCount       int64       `json:"hit_count"`
-	TurnCount      int64       `json:"turn_count"`
-	Tokens         TokenTotals `json:"tokens"`
-	TotalLatencyMs int64       `json:"total_latency_ms"`
-	LastLatencyMs  int64       `json:"last_latency_ms"`
-	CreatedAt      time.Time   `json:"created_at"`
-	LastUsedAt     time.Time   `json:"last_used_at"`
+	SessionID       string      `json:"session_id"`
+	ParentSessionID string      `json:"parent_session_id,omitempty"`
+	IsCheckpoint    bool        `json:"is_checkpoint,omitempty"`
+	ExplicitKey     string      `json:"explicit_key,omitempty"`
+	Mode            string      `json:"mode"`
+	Cwd             string      `json:"cwd"`
+	ModelID         string      `json:"model_id"`
+	MessageCount    int         `json:"message_count"`
+	OpenInACP       bool        `json:"open_in_acp"`
+	HitCount        int64       `json:"hit_count"`
+	TurnCount       int64       `json:"turn_count"`
+	Tokens          TokenTotals `json:"tokens"`
+	TotalLatencyMs  int64       `json:"total_latency_ms"`
+	LastLatencyMs   int64       `json:"last_latency_ms"`
+	CreatedAt       time.Time   `json:"created_at"`
+	LastUsedAt      time.Time   `json:"last_used_at"`
 }
 
 // ListSessions returns tracked sessions sorted by most recently used.
@@ -817,20 +1042,22 @@ func (m *Manager) ListSessions() []SessionInfo {
 	out := make([]SessionInfo, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		out = append(out, SessionInfo{
-			SessionID:      s.SessionID,
-			ExplicitKey:    s.ExplicitKey,
-			Mode:           s.Mode,
-			Cwd:            s.Cwd,
-			ModelID:        s.ModelID,
-			MessageCount:   len(s.MsgHashes),
-			OpenInACP:      s.OpenInACP,
-			HitCount:       s.HitCount,
-			TurnCount:      s.TurnCount,
-			Tokens:         s.Tokens,
-			TotalLatencyMs: s.TotalLatencyMs,
-			LastLatencyMs:  s.LastLatencyMs,
-			CreatedAt:      s.CreatedAt,
-			LastUsedAt:     s.LastUsedAt,
+			SessionID:       s.SessionID,
+			ParentSessionID: s.ParentSessionID,
+			IsCheckpoint:    s.IsCheckpoint,
+			ExplicitKey:     s.ExplicitKey,
+			Mode:            s.Mode,
+			Cwd:             s.Cwd,
+			ModelID:         s.ModelID,
+			MessageCount:    len(s.MsgHashes),
+			OpenInACP:       s.OpenInACP,
+			HitCount:        s.HitCount,
+			TurnCount:       s.TurnCount,
+			Tokens:          s.Tokens,
+			TotalLatencyMs:  s.TotalLatencyMs,
+			LastLatencyMs:   s.LastLatencyMs,
+			CreatedAt:       s.CreatedAt,
+			LastUsedAt:      s.LastUsedAt,
 		})
 	}
 	m.mu.RUnlock()
@@ -1022,6 +1249,7 @@ func (m *Manager) loadStore() error {
 	m.stats.TotalRequests = store.TotalRequests
 	m.stats.CacheHits = store.CacheHits
 	m.stats.CacheResumes = store.CacheResumes
+	m.stats.CacheForks = store.CacheForks
 	m.stats.CacheMisses = store.CacheMisses
 	m.stats.Errors = store.Errors
 	m.stats.Tokens = store.GlobalTokens
@@ -1064,21 +1292,23 @@ func (m *Manager) snapshotLocked() persistedStore {
 			continue
 		}
 		copied := &SessionRecord{
-			SessionID:      s.SessionID,
-			ExplicitKey:    s.ExplicitKey,
-			Mode:           s.Mode,
-			Cwd:            s.Cwd,
-			ModelID:        s.ModelID,
-			SystemPrompt:   s.SystemPrompt,
-			SystemHash:     s.SystemHash,
-			MsgHashes:      append([]string(nil), s.MsgHashes...),
-			CreatedAt:      s.CreatedAt,
-			LastUsedAt:     s.LastUsedAt,
-			HitCount:       s.HitCount,
-			TurnCount:      s.TurnCount,
-			Tokens:         s.Tokens,
-			TotalLatencyMs: s.TotalLatencyMs,
-			LastLatencyMs:  s.LastLatencyMs,
+			SessionID:       s.SessionID,
+			ParentSessionID: s.ParentSessionID,
+			IsCheckpoint:    s.IsCheckpoint,
+			ExplicitKey:     s.ExplicitKey,
+			Mode:            s.Mode,
+			Cwd:             s.Cwd,
+			ModelID:         s.ModelID,
+			SystemPrompt:    s.SystemPrompt,
+			SystemHash:      s.SystemHash,
+			MsgHashes:       append([]string(nil), s.MsgHashes...),
+			CreatedAt:       s.CreatedAt,
+			LastUsedAt:      s.LastUsedAt,
+			HitCount:        s.HitCount,
+			TurnCount:       s.TurnCount,
+			Tokens:          s.Tokens,
+			TotalLatencyMs:  s.TotalLatencyMs,
+			LastLatencyMs:   s.LastLatencyMs,
 		}
 		list = append(list, copied)
 	}
@@ -1093,6 +1323,7 @@ func (m *Manager) snapshotLocked() persistedStore {
 		TotalRequests: m.stats.TotalRequests,
 		CacheHits:     m.stats.CacheHits,
 		CacheResumes:  m.stats.CacheResumes,
+		CacheForks:    m.stats.CacheForks,
 		CacheMisses:   m.stats.CacheMisses,
 		Errors:        m.stats.Errors,
 		GlobalTokens:  m.stats.Tokens,
