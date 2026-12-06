@@ -367,12 +367,21 @@ func (m *Manager) activateCandidate(
 	}
 
 	if m.isForkCheckpointsEnabled() && m.acpClient.SupportsFork() {
-		turn, err := m.activateViaFork(ctx, s, matchedCount, fp, explicitKey, effectiveModel, reasoningEffort)
-		if err == nil {
-			return turn, nil
-		}
-		if m.debug {
-			log.Printf("[session] fork checkpoint failed for %s (%v); falling back to in-place reuse", s.SessionID, err)
+		if s.IsCheckpoint {
+			// Matched an immutable checkpoint (user regenerated or edited a prior turn):
+			// fork a fresh active branch while keeping the checkpoint intact for further retries.
+			turn, err := m.activateViaFork(ctx, s, matchedCount, fp, explicitKey, effectiveModel, reasoningEffort)
+			if err == nil {
+				return turn, nil
+			}
+			if m.debug {
+				log.Printf("[session] fork from checkpoint %s failed (%v); falling back to in-place reuse", s.SessionID, err)
+			}
+		} else {
+			// Normal continuation on the active conversation session:
+			// fork a silent closed backup checkpoint first, then advance IN-PLACE on `s.SessionID`
+			// so upstream server-side Prompt KV Cache (keyed by sessionId) stays 100% warm!
+			m.createSilentBackupCheckpoint(ctx, s)
 		}
 	}
 
@@ -428,6 +437,62 @@ func (m *Manager) activateCandidate(
 		DeltaMessages: delta,
 		IsFullReplay:  false,
 	}, nil
+}
+
+func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *SessionRecord) {
+	if active == nil || len(active.MsgHashes) == 0 {
+		return
+	}
+	res, err := m.acpClient.ForkSession(ctx, active.SessionID, active.Cwd, active.Mode)
+	if err != nil || res == nil || strings.TrimSpace(res.SessionID) == "" {
+		if m.debug && err != nil {
+			log.Printf("[session] silent backup fork failed for %s (%v); continuing in-place", active.SessionID, err)
+		}
+		return
+	}
+
+	// Close the backup session in ACP immediately so it occupies zero RAM;
+	// `agy acp` supports `session/fork` directly on closed sessions.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = m.acpClient.CloseSession(closeCtx, res.SessionID)
+	cancel()
+
+	now := time.Now().UTC()
+	backup := &SessionRecord{
+		SessionID:       res.SessionID,
+		ParentSessionID: active.SessionID,
+		IsCheckpoint:    true,
+		ExplicitKey:     active.ExplicitKey,
+		Mode:            active.Mode,
+		Cwd:             active.Cwd,
+		ModelID:         active.ModelID,
+		SystemPrompt:    active.SystemPrompt,
+		SystemHash:      active.SystemHash,
+		MsgHashes:       append([]string(nil), active.MsgHashes...),
+		OpenInACP:       false,
+		CreatedAt:       now,
+		LastUsedAt:      now,
+	}
+
+	m.mu.Lock()
+	m.sessions[backup.SessionID] = backup
+	// Keep only the newest defaultCheckpointDepth backup checkpoints for this active session.
+	var backups []*SessionRecord
+	for _, rec := range m.sessions {
+		if rec.ParentSessionID == active.SessionID && rec.IsCheckpoint && !rec.inFlight {
+			backups = append(backups, rec)
+		}
+	}
+	if len(backups) > defaultCheckpointDepth {
+		sort.Slice(backups, func(i, j int) bool {
+			return backups[i].LastUsedAt.Before(backups[j].LastUsedAt)
+		})
+		excess := len(backups) - defaultCheckpointDepth
+		for i := 0; i < excess; i++ {
+			delete(m.sessions, backups[i].SessionID)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) activateViaFork(

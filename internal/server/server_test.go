@@ -1047,7 +1047,8 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	}
 	a1 := *resp1.Choices[0].Message.Content
 
-	// Turn 2: HIT -> forks S1 (S1 becomes checkpoint) into S2
+	// Turn 2: HIT -> creates silent backup checkpoint of S1, then executes IN-PLACE on S1
+	// so upstream server-side KV cache (keyed by sessionId) stays warm!
 	resp2, hdr2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1059,12 +1060,12 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	if hdr2.Get("X-AGY-Cache-Status") != session.CacheStatusHit {
 		t.Fatalf("turn 2 expected HIT, got %s", hdr2.Get("X-AGY-Cache-Status"))
 	}
-	sid2 := hdr2.Get("X-AGY-Session-Id")
-	if sid2 == hdr1.Get("X-AGY-Session-Id") {
-		t.Fatalf("turn 2 expected forked session ID different from checkpoint S1")
+	sid1 := hdr1.Get("X-AGY-Session-Id")
+	if hdr2.Get("X-AGY-Session-Id") != sid1 {
+		t.Fatalf("turn 2 expected in-place reuse of %s to preserve KV cache, got %s", sid1, hdr2.Get("X-AGY-Session-Id"))
 	}
 
-	// Turn 2 Regenerate (user clicks refresh on A2): should hit checkpoint S1 with FORKED!
+	// Turn 2 Regenerate (user clicks refresh on A2): should hit silent backup checkpoint with FORKED!
 	resp2Retry, hdr2Retry := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1079,9 +1080,13 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	if hdr2Retry.Get("X-AGY-Cached-Messages") != "2/3" {
 		t.Fatalf("turn 2 regenerate expected 2/3 cached messages, got %s", hdr2Retry.Get("X-AGY-Cached-Messages"))
 	}
+	sidRetry := hdr2Retry.Get("X-AGY-Session-Id")
+	if sidRetry == sid1 {
+		t.Fatalf("turn 2 regenerate expected a new forked session ID, got same %s", sid1)
+	}
 	a2Retry := *resp2Retry.Choices[0].Message.Content
 
-	// Turn 3 advancing from regenerated A2: HIT, and abandoned sibling S2 should be pruned!
+	// Turn 3 advancing from regenerated A2: HIT in-place on sidRetry (KV cache stays warm on sidRetry!)
 	_, hdr3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1098,17 +1103,13 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	if hdr3.Get("X-AGY-Cached-Messages") != "4/5" {
 		t.Fatalf("turn 3 expected 4/5 cached messages, got %s", hdr3.Get("X-AGY-Cached-Messages"))
 	}
+	if hdr3.Get("X-AGY-Session-Id") != sidRetry {
+		t.Fatalf("turn 3 expected in-place reuse of %s to preserve KV cache, got %s", sidRetry, hdr3.Get("X-AGY-Session-Id"))
+	}
 
 	stats := mgr.Stats()
 	if stats.CacheMisses != 1 || stats.CacheHits != 2 || stats.CacheForks != 1 {
 		t.Fatalf("unexpected stats after fork workflow: %+v", stats)
-	}
-
-	// Verify abandoned sibling sid2 was pruned after turn 3 committed
-	for _, s := range mgr.ListSessions() {
-		if s.SessionID == sid2 {
-			t.Fatalf("expected abandoned sibling %s to be pruned, still present", sid2)
-		}
 	}
 	_ = resp2
 }
