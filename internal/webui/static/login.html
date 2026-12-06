@@ -3,19 +3,67 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0b1120">
-  <title>AGY ACP Proxy 登录</title>
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <title>登录 · AGY ACP Proxy</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("agy_acp_theme");
+        if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t);
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1a2436;
-      --border: #263248;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --danger: #f87171;
+      color-scheme: light dark;
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --border: #eaeaea;
+      --border-strong: #d4d4d4;
+      --text: #171717;
+      --muted: #666666;
+      --cta-bg: #171717;
+      --cta-fg: #ffffff;
+      --cta-hover: #333333;
+      --code-bg: #f4f4f5;
+      --red: #dc2626;
+      --red-tint: rgba(239, 68, 68, 0.1);
+      --red-border: rgba(239, 68, 68, 0.3);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #000000;
+        --surface: #0a0a0a;
+        --border: #242424;
+        --border-strong: #383838;
+        --text: #ededed;
+        --muted: #888888;
+        --cta-bg: #ededed;
+        --cta-fg: #0a0a0a;
+        --cta-hover: #ffffff;
+        --code-bg: #171717;
+        --red: #ff6166;
+        --red-tint: rgba(239, 68, 68, 0.14);
+        --red-border: rgba(255, 97, 102, 0.32);
+      }
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #000000;
+      --surface: #0a0a0a;
+      --border: #242424;
+      --border-strong: #383838;
+      --text: #ededed;
+      --muted: #888888;
+      --cta-bg: #ededed;
+      --cta-fg: #0a0a0a;
+      --cta-hover: #ffffff;
+      --code-bg: #171717;
+      --red: #ff6166;
+      --red-tint: rgba(239, 68, 68, 0.14);
+      --red-border: rgba(255, 97, 102, 0.32);
     }
     * { box-sizing: border-box; }
     body {
@@ -25,114 +73,103 @@
       align-items: center;
       justify-content: center;
       padding: 20px;
-      background: radial-gradient(circle at top, #172554 0%, var(--bg) 55%);
+      background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: "Geist", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
     .card {
       width: 100%;
-      max-width: 400px;
+      max-width: 390px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 26px 24px;
-      box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
+      border-radius: 10px;
+      padding: 28px 24px;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       margin-bottom: 16px;
-    }
-    .logo {
-      width: 38px;
-      height: 38px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-      color: #fff;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
     }
     h1 {
       margin: 0;
       font-size: 17px;
       font-weight: 600;
+      letter-spacing: -0.02em;
     }
     .desc {
       margin: 0 0 18px;
       font-size: 13px;
       color: var(--muted);
-      line-height: 1.5;
+      line-height: 1.55;
+    }
+    .desc code {
+      font-family: "Geist Mono", ui-monospace, monospace;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text);
     }
     label {
       display: block;
       font-size: 12px;
+      font-weight: 500;
       color: var(--muted);
       margin-bottom: 6px;
     }
     input {
       width: 100%;
-      padding: 11px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
+      padding: 10px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
       color: var(--text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 16px;
       outline: none;
     }
-    input:focus {
-      border-color: var(--primary);
-    }
+    input:focus { border-color: var(--text); }
     button {
-      margin-top: 14px;
+      margin-top: 16px;
       width: 100%;
+      min-height: 42px;
       padding: 10px 14px;
       border: none;
-      border-radius: 8px;
-      background: var(--primary);
-      color: #fff;
+      border-radius: 7px;
+      background: var(--cta-bg);
+      color: var(--cta-fg);
       font-size: 14px;
       font-weight: 500;
       cursor: pointer;
     }
-    button:hover {
-      background: var(--primary-hover);
-    }
-    button:disabled {
-      opacity: 0.65;
-      cursor: not-allowed;
-    }
+    button:hover:not(:disabled) { background: var(--cta-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
     .err {
       margin-top: 12px;
       padding: 9px 11px;
-      border-radius: 8px;
-      background: rgba(239, 68, 68, 0.14);
-      border: 1px solid rgba(239, 68, 68, 0.4);
-      color: var(--danger);
+      border-radius: 7px;
+      background: var(--red-tint);
+      border: 1px solid var(--red-border);
+      color: var(--red);
       font-size: 13px;
       display: none;
     }
-    .err.show {
-      display: block;
-    }
+    .err.show { display: block; }
   </style>
 </head>
 <body>
   <form id="loginForm" class="card">
     <div class="brand">
-      <div class="logo">AGY</div>
-      <div>
-        <h1>AGY ACP 控制台验证</h1>
-      </div>
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><polygon points="12 3 22 20 2 20"/></svg>
+      <h1>AGY ACP Proxy</h1>
     </div>
-    <p class="desc">请输入服务配置的 <code>api_key</code> 以访问控制台、会话 Token 统计与模型列表。</p>
+    <p class="desc">请输入服务配置的 <code>api_key</code> 以进入控制台。</p>
     <label for="apiKeyInput">API Key</label>
     <input id="apiKeyInput" type="password" placeholder="sk-agy-..." autocomplete="current-password" required autofocus>
-    <button id="submitBtn" type="submit">验证并进入控制台</button>
-    <div id="errBox" class="err"></div>
+    <button id="submitBtn" type="submit">继续</button>
+    <div id="errBox" class="err" role="alert"></div>
   </form>
 
   <script>
