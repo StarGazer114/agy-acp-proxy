@@ -185,6 +185,116 @@ code, pre, .mono {
   margin-bottom: 18px;
 }
 
+.time-filter-collapse {
+  padding: 0;
+  margin-bottom: 14px;
+  overflow: hidden;
+}
+
+.time-filter-summary {
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 16px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.time-filter-summary::-webkit-details-marker {
+  display: none;
+}
+
+.time-filter-summary:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.time-filter-summary-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.time-filter-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.time-filter-current {
+  font-size: 13px;
+  font-weight: 600;
+  color: #93c5fd;
+}
+
+.time-filter-chevron {
+  color: var(--muted);
+  font-size: 13px;
+  transition: transform 0.18s ease;
+}
+
+.time-filter-collapse[open] .time-filter-chevron {
+  transform: rotate(180deg);
+}
+
+.time-filter-body {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.range-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.range-btn {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.range-btn:hover {
+  color: var(--text);
+  border-color: #3b4d6b;
+}
+
+.range-btn.active {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.55);
+}
+
+.range-custom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.date-input {
+  min-width: 140px;
+  color-scheme: dark;
+}
+
+.range-sep {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .kpi-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -802,6 +912,48 @@ tbody tr:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 14px;
+  }
+
+  .time-filter-summary {
+    padding: 10px 12px;
+  }
+
+  .time-filter-body {
+    padding: 10px 12px 12px;
+  }
+
+  .range-presets {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+    gap: 6px;
+  }
+
+  .range-btn {
+    padding: 8px 4px;
+    text-align: center;
+    font-size: 12px;
+    min-height: 36px;
+  }
+
+  .range-custom {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .range-custom .date-input {
+    min-width: 0;
+    width: 100%;
+    font-size: 14px;
+    padding: 7px 6px;
+  }
+
+  .range-custom .btn {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: 38px;
   }
 
   .kpi-card {

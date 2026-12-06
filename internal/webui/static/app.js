@@ -6,6 +6,7 @@
   let lastDashboard = null;
   let configLoaded = false;
   let apiKeyConfigured = true;
+  let timeFilter = { mode: "24h", startDate: "", endDate: "" };
 
   const $ = (id) => document.getElementById(id);
 
@@ -32,6 +33,21 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function fmtDateInput(d) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   }
 
   function fmtShortTime(iso) {
@@ -108,9 +124,65 @@
     return '<span class="badge badge-warn">MISS</span>';
   }
 
+  function parseLocalDateBound(dateStr, endOfDay) {
+    const parts = (dateStr || "").split("-").map((v) => parseInt(v, 10));
+    if (parts.length !== 3 || parts.some((v) => Number.isNaN(v))) return null;
+    if (endOfDay) {
+      return new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59, 999);
+    }
+    return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+  }
+
+  function resolveDashboardRange() {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+
+    if (timeFilter.mode === "all") {
+      return { query: "", label: "全部历史累计" };
+    }
+    if (timeFilter.mode === "today") {
+      const qs = `?from=${encodeURIComponent(todayStart.toISOString())}&to=${encodeURIComponent(todayEnd.toISOString())}`;
+      return { query: qs, label: `今天 (${fmtDateInput(now)})` };
+    }
+    if (timeFilter.mode === "7d") {
+      const start = new Date(todayStart.getTime() - 6 * 24 * 3600 * 1000);
+      const qs = `?from=${encodeURIComponent(start.toISOString())}&to=${encodeURIComponent(todayEnd.toISOString())}`;
+      return { query: qs, label: `近 7 天 (${fmtDateInput(start)} ~ ${fmtDateInput(now)})` };
+    }
+    if (timeFilter.mode === "custom" && timeFilter.startDate) {
+      const endStr = timeFilter.endDate || timeFilter.startDate;
+      const from = parseLocalDateBound(timeFilter.startDate, false);
+      const to = parseLocalDateBound(endStr, true);
+      if (from && to) {
+        const qs = `?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`;
+        const label = timeFilter.startDate === endStr
+          ? `指定日期 (${timeFilter.startDate})`
+          : `自定义区间 (${timeFilter.startDate} ~ ${endStr})`;
+        return { query: qs, label };
+      }
+    }
+    // Default: last 24 hours
+    const from24 = new Date(now.getTime() - 24 * 3600 * 1000);
+    const qs = `?from=${encodeURIComponent(from24.toISOString())}&to=${encodeURIComponent(now.toISOString())}`;
+    return { query: qs, label: "最近 24 小时" };
+  }
+
+  function syncRangeButtonsUI(label) {
+    document.querySelectorAll(".range-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-range") === timeFilter.mode);
+    });
+    const el = $("activeRangeLabel");
+    if (el && label) {
+      el.textContent = label;
+    }
+  }
+
   async function refreshDashboard() {
     try {
-      const data = await apiFetch("/api/dashboard");
+      const range = resolveDashboardRange();
+      syncRangeButtonsUI(range.label);
+      const data = await apiFetch("/api/dashboard" + range.query);
       lastDashboard = data;
       $("bannerAlert").classList.add("hidden");
       renderDashboard(data);
@@ -436,7 +508,7 @@
         ? `<span class="badge badge-danger" title="${esc(r.error)}">错误</span>`
         : `<span class="badge badge-ok">${esc(r.finish_reason || "stop")}</span>`;
       return `<tr>
-        <td data-label="时间" class="mono">${esc(fmtShortTime(r.timestamp))}</td>
+        <td data-label="日期时间" class="mono">${esc(fmtDateTime(r.timestamp))}</td>
         <td data-label="会话 ID"><span class="mono" title="${esc(r.session_id)}">${esc(shortId(r.session_id))}</span></td>
         <td data-label="模型" class="mono">${esc(r.model_id || "-")}</td>
         <td data-label="模式"><span class="badge badge-muted">${esc(r.mode)}</span></td>
@@ -838,6 +910,46 @@ print(resp.choices[0].message.content)`;
     document.body.removeChild(ta);
     showToast("已复制到剪贴板");
   }
+
+  // Time filter bindings
+  function closeTimeFilterCollapse() {
+    const details = $("timeFilterCollapse");
+    if (details) details.open = false;
+  }
+
+  document.querySelectorAll(".range-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      timeFilter.mode = btn.getAttribute("data-range") || "24h";
+      closeTimeFilterCollapse();
+      refreshDashboard();
+    });
+  });
+
+  $("btnApplyCustomRange").addEventListener("click", () => {
+    let startVal = ($("filterStartDate").value || "").trim();
+    let endVal = ($("filterEndDate").value || "").trim();
+    if (!startVal && !endVal) {
+      showToast("请先选择开始日期或日期区间", true);
+      return;
+    }
+    if (!startVal && endVal) {
+      startVal = endVal;
+      $("filterStartDate").value = startVal;
+    }
+    if (!endVal) {
+      endVal = startVal;
+    }
+    if (startVal > endVal) {
+      const tmp = startVal;
+      startVal = endVal;
+      endVal = tmp;
+      $("filterStartDate").value = startVal;
+      $("filterEndDate").value = endVal;
+    }
+    timeFilter = { mode: "custom", startDate: startVal, endDate: endVal };
+    closeTimeFilterCollapse();
+    refreshDashboard();
+  });
 
   // Event bindings
   document.querySelectorAll(".tab").forEach((btn) => {

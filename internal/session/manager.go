@@ -1098,6 +1098,92 @@ func (m *Manager) RecentTurns() []TurnLogEntry {
 	return out
 }
 
+// RangeSummary computes aggregate stats, per-model stats, and turn entries filtered by [from, to].
+// A zero from or to leaves that bound open.
+func (m *Manager) RangeSummary(from, to time.Time) (ManagerStats, []ModelUsageStats, []TurnLogEntry) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	stats := ManagerStats{
+		TrackedSessions:  len(m.sessions),
+		SessionStorePath: m.storePath,
+	}
+	for _, s := range m.sessions {
+		if s.OpenInACP {
+			stats.OpenSessions++
+		}
+	}
+
+	modelMap := map[string]*ModelUsageStats{}
+	filtered := make([]TurnLogEntry, 0, len(m.recentTurns))
+
+	for _, r := range m.recentTurns {
+		if !from.IsZero() && r.Timestamp.Before(from) {
+			continue
+		}
+		if !to.IsZero() && r.Timestamp.After(to) {
+			continue
+		}
+		filtered = append(filtered, r)
+
+		key := strings.TrimSpace(r.ModelID)
+		if key == "" {
+			key = "(default)"
+		}
+		ms, ok := modelMap[key]
+		if !ok {
+			ms = &ModelUsageStats{ModelID: key}
+			modelMap[key] = ms
+		}
+
+		stats.TotalRequests++
+		ms.Requests++
+		ms.TotalLatencyMs += r.LatencyMs
+		if r.Timestamp.After(ms.LastUsedAt) {
+			ms.LastUsedAt = r.Timestamp
+		}
+
+		if r.Error != "" {
+			stats.Errors++
+			ms.Errors++
+			continue
+		}
+
+		stats.Tokens.Add(r.Tokens)
+		ms.Tokens.Add(r.Tokens)
+		switch r.CacheStatus {
+		case CacheStatusHit:
+			stats.CacheHits++
+			ms.CacheHits++
+		case CacheStatusResumed:
+			stats.CacheResumes++
+			ms.CacheResumes++
+		case CacheStatusForked:
+			stats.CacheForks++
+			ms.CacheForks++
+		default:
+			stats.CacheMisses++
+			ms.CacheMisses++
+		}
+	}
+
+	modelList := make([]ModelUsageStats, 0, len(modelMap))
+	for _, ms := range modelMap {
+		modelList = append(modelList, *ms)
+	}
+	sort.Slice(modelList, func(i, j int) bool {
+		if modelList[i].Tokens.TotalTokens != modelList[j].Tokens.TotalTokens {
+			return modelList[i].Tokens.TotalTokens > modelList[j].Tokens.TotalTokens
+		}
+		if modelList[i].Requests != modelList[j].Requests {
+			return modelList[i].Requests > modelList[j].Requests
+		}
+		return modelList[i].ModelID < modelList[j].ModelID
+	})
+
+	return stats, modelList, filtered
+}
+
 // ResetStats clears aggregate counters, per-model token totals, and recent turn logs
 // without discarding cached session hash chains.
 func (m *Manager) ResetStats() {

@@ -24,7 +24,7 @@
   "idle_close_ttl_seconds": 1800,
   "session_persist_ttl_seconds": 86400,
   "janitor_interval_seconds": 60,
-  "recent_requests_limit": 100,
+  "recent_requests_limit": 2000,
   "request_timeout_seconds": 600,
   "prompt_chunk_max_bytes": 153600,
   "sse_heartbeat_seconds": 15,

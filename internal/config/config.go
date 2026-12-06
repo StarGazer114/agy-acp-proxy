@@ -81,7 +81,7 @@ func DefaultConfig() Config {
 		IdleCloseTTLSeconds:         1800,
 		SessionPersistTTLSeconds:    86400,
 		JanitorIntervalSeconds:      60,
-		RecentRequestsLimit:         100,
+		RecentRequestsLimit:         2000,
 		RequestTimeoutSeconds:       600,
 		PromptChunkMaxBytes:         153600,
 		SSEHeartbeatSeconds:         15,

@@ -393,6 +393,43 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		defaultModel = catalog.DefaultModelID
 	}
 
+	var (
+		fromTime time.Time
+		toTime   time.Time
+		filtered bool
+	)
+	if rawFrom := strings.TrimSpace(r.URL.Query().Get("from")); rawFrom != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, rawFrom)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid from timestamp %q (expected RFC3339)", rawFrom), "invalid_request_error", "invalid_time_range")
+			return
+		}
+		fromTime = parsed
+		filtered = true
+	}
+	if rawTo := strings.TrimSpace(r.URL.Query().Get("to")); rawTo != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, rawTo)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid to timestamp %q (expected RFC3339)", rawTo), "invalid_request_error", "invalid_time_range")
+			return
+		}
+		toTime = parsed
+		filtered = true
+	}
+
+	var (
+		dashStats      session.ManagerStats
+		dashModelStats []session.ModelUsageStats
+		dashRecent     []session.TurnLogEntry
+	)
+	if filtered {
+		dashStats, dashModelStats, dashRecent = s.sessionMgr.RangeSummary(fromTime, toTime)
+	} else {
+		dashStats = s.sessionMgr.Stats()
+		dashModelStats = s.sessionMgr.ModelStats()
+		dashRecent = s.sessionMgr.RecentTurns()
+	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"health": map[string]interface{}{
 			"status":          "ok",
@@ -406,10 +443,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
 			"started_at":      s.startedAt,
 		},
-		"stats":           s.sessionMgr.Stats(),
-		"model_stats":     s.sessionMgr.ModelStats(),
+		"stats":           dashStats,
+		"model_stats":     dashModelStats,
 		"sessions":        s.sessionMgr.ListSessions(),
-		"recent_requests": s.sessionMgr.RecentTurns(),
+		"recent_requests": dashRecent,
 		"models": map[string]interface{}{
 			"default_model":    defaultModel,
 			"available_models": availableModels,

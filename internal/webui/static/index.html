@@ -50,6 +50,30 @@
 
     <!-- Tab 1: Overview -->
     <section id="tab-overview" class="tab-panel active">
+      <details id="timeFilterCollapse" class="panel time-filter-collapse">
+        <summary class="time-filter-summary">
+          <span class="time-filter-summary-left">
+            <span class="time-filter-label">时间范围</span>
+            <strong id="activeRangeLabel" class="time-filter-current">最近 24 小时</strong>
+          </span>
+          <span class="time-filter-chevron" aria-hidden="true">▾</span>
+        </summary>
+        <div class="time-filter-body">
+          <div class="range-presets" role="group" aria-label="快捷时间范围">
+            <button class="range-btn active" data-range="24h" type="button">最近 24 小时</button>
+            <button class="range-btn" data-range="today" type="button">今天</button>
+            <button class="range-btn" data-range="7d" type="button">近 7 天</button>
+            <button class="range-btn" data-range="all" type="button">全部</button>
+          </div>
+          <div class="range-custom">
+            <input id="filterStartDate" class="input input-sm date-input" type="date" aria-label="开始日期" title="开始日期（仅填此项可筛选单日）">
+            <span class="range-sep">至</span>
+            <input id="filterEndDate" class="input input-sm date-input" type="date" aria-label="结束日期" title="结束日期（留空则按单日筛选）">
+            <button id="btnApplyCustomRange" class="btn btn-primary btn-sm" type="button">按日期筛选</button>
+          </div>
+        </div>
+      </details>
+
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">总 Token 消耗</div>
@@ -155,7 +179,7 @@
           <table class="responsive-table">
             <thead>
               <tr>
-                <th>时间</th>
+                <th>日期时间</th>
                 <th>会话 ID</th>
                 <th>模型</th>
                 <th>模式</th>

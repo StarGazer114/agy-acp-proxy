@@ -1224,6 +1224,82 @@ func TestAPIKeyRedactionAndRotation(t *testing.T) {
 	_ = newBearerResp.Body.Close()
 }
 
+func TestDashboardTimeRangeFilter(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tOld := now.Add(-48 * time.Hour)
+	tRecent := now.Add(-2 * time.Hour)
+
+	seed := fmt.Sprintf(`{
+  "version": 2,
+  "updated_at": %q,
+  "total_requests": 2,
+  "cache_hits": 1,
+  "cache_misses": 1,
+  "global_tokens": {"prompt_tokens": 300, "cached_tokens": 100, "completion_tokens": 60, "total_tokens": 360},
+  "recent_turns": [
+    {"timestamp": %q, "session_id": "s-new", "model_id": "gemini-4-neon-high", "mode": "gateway", "cache_status": "HIT", "matched_messages": 2, "total_messages": 3, "stream": true, "latency_ms": 120, "tokens": {"prompt_tokens": 200, "cached_tokens": 100, "completion_tokens": 40, "total_tokens": 240}, "finish_reason": "stop"},
+    {"timestamp": %q, "session_id": "s-old", "model_id": "gemini-4-hydrogen-low", "mode": "gateway", "cache_status": "MISS", "matched_messages": 0, "total_messages": 1, "stream": false, "latency_ms": 80, "tokens": {"prompt_tokens": 100, "cached_tokens": 0, "completion_tokens": 20, "total_tokens": 120}, "finish_reason": "stop"}
+  ],
+  "sessions": []
+}`, now.Format(time.RFC3339), tRecent.Format(time.RFC3339), tOld.Format(time.RFC3339))
+	if err := os.WriteFile(storePath, []byte(seed), 0600); err != nil {
+		t.Fatalf("write seed store: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+	cfg.GatewayWorkspaceDir = filepath.Join(tmpDir, "gw")
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Filter last 24h -> should only include the recent turn (240 tokens, 1 HIT, 1 model)
+	from24 := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	toNow := now.Add(time.Minute).Format(time.RFC3339)
+	resp, err := http.Get(fmt.Sprintf("%s/api/dashboard?from=%s&to=%s", ts.URL, from24, toNow))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/dashboard (24h) failed: err=%v status=%v", err, resp)
+	}
+	var dash struct {
+		Stats          session.ManagerStats      `json:"stats"`
+		ModelStats     []session.ModelUsageStats `json:"model_stats"`
+		RecentRequests []session.TurnLogEntry    `json:"recent_requests"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&dash); err != nil {
+		t.Fatalf("decode filtered dashboard: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if dash.Stats.TotalRequests != 1 || dash.Stats.CacheHits != 1 || dash.Stats.CacheMisses != 0 || dash.Stats.Tokens.TotalTokens != 240 {
+		t.Fatalf("unexpected 24h stats: %+v", dash.Stats)
+	}
+	if len(dash.ModelStats) != 1 || dash.ModelStats[0].ModelID != "gemini-4-neon-high" {
+		t.Fatalf("unexpected 24h model_stats: %+v", dash.ModelStats)
+	}
+	if len(dash.RecentRequests) != 1 || dash.RecentRequests[0].SessionID != "s-new" {
+		t.Fatalf("unexpected 24h recent_requests: %+v", dash.RecentRequests)
+	}
+
+	// 2. Invalid timestamp returns 400
+	badResp, err := http.Get(ts.URL + "/api/dashboard?from=not-a-date")
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid from param, got err=%v status=%v", err, badResp)
+	}
+	_ = badResp.Body.Close()
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a
