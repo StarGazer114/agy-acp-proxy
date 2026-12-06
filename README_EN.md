@@ -121,6 +121,51 @@ Diagnostic response headers returned on `/v1/chat/completions`:
 
 ---
 
+## Docker Deployment (`slim` and `full` Images)
+
+Multi-arch (`linux/amd64`, `linux/arm64`) Docker images are published to GHCR with two variants:
+
+| Image Tag | Description | Best For |
+|---|---|---|
+| `ghcr.io/stargazer114/agy-acp-proxy:latest` / `:slim` | **Slim image (without `agy`)** — gateway binary only | Host already has `agy` installed and authenticated |
+| `ghcr.io/stargazer114/agy-acp-proxy:full` | **Full image (with bundled `agy` CLI)** | Pure containerized deployment without installing `agy` on the host |
+
+### Option 1: Slim Image (Mount Host `agy`, Recommended)
+
+```bash
+docker compose up -d
+```
+
+Or run directly:
+
+```bash
+docker run -d --name agy-acp-proxy --restart unless-stopped \
+  -p 127.0.0.1:8318:8318 \
+  -v "$(pwd)/data:/data" \
+  -v /root/.local/bin/agy:/usr/local/bin/agy:ro \
+  -v /root/.gemini:/root/.gemini \
+  ghcr.io/stargazer114/agy-acp-proxy:latest
+```
+
+### Option 2: Full Image (Bundled `agy` Environment)
+
+```bash
+# Start the bundled-agy container via the `full` Compose profile
+docker compose --profile full up -d agy-acp-proxy-full
+
+# Authenticate agy once inside the container (persisted in the Docker volume)
+docker exec -it agy-acp-proxy-full agy
+```
+
+To build locally:
+
+```bash
+docker build --target slim -t agy-acp-proxy:slim .
+docker build --target full -t agy-acp-proxy:full .
+```
+
+---
+
 ## Production Deployment (systemd + Nginx / OpenResty)
 
 See the templates in `deploy/`:

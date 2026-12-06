@@ -121,6 +121,53 @@ make build        # 或: go build -trimpath -o agy-acp-proxy ./cmd/agy-acp-proxy
 
 ---
 
+## Docker 部署（提供 `slim` 与 `full` 两种镜像）
+
+项目提供多架构（`linux/amd64`、`linux/arm64`）Docker 镜像（自动发布至 GHCR）：
+
+| 镜像标签 | 说明 | 适用场景 |
+|---|---|---|
+| `ghcr.io/stargazer114/agy-acp-proxy:latest` / `:slim` | **轻量镜像（不带 `agy`）**，仅打包网关本体 | 宿主机已安装并登录 `agy`，挂载宿主机二进制与 `~/.gemini` |
+| `ghcr.io/stargazer114/agy-acp-proxy:full` | **完整镜像（自带 `agy` 环境）**，镜像内预装 `agy` CLI | 宿主机未安装 `agy`，希望全容器化部署 |
+
+### 方式 1：轻量镜像（挂载宿主机 `agy`，推荐）
+
+```bash
+docker compose up -d
+```
+
+或手动构建 / 运行：
+
+```bash
+docker build --target slim -t agy-acp-proxy:slim .
+docker run -d --name agy-acp-proxy --restart unless-stopped \
+  -p 127.0.0.1:8318:8318 \
+  -v "$(pwd)/data:/data" \
+  -v /root/.local/bin/agy:/usr/local/bin/agy:ro \
+  -v /root/.gemini:/root/.gemini \
+  ghcr.io/stargazer114/agy-acp-proxy:latest
+```
+
+### 方式 2：自带 `agy` 环境的完整镜像
+
+```bash
+# 启动完整版容器（使用 docker-compose.yml 中的 full profile）
+docker compose --profile full up -d agy-acp-proxy-full
+
+# 首次进入容器完成一次 agy 账号登录（登录态持久化在 Docker Volume 中）
+docker exec -it agy-acp-proxy-full agy
+```
+
+或本地自行构建完整镜像：
+
+```bash
+docker build --target full -t agy-acp-proxy:full .
+```
+
+> 首次启动时若 `/data/config.json` 不存在，容器入口脚本会自动生成默认配置（监听 `0.0.0.0:8318`、持久化 `/data/sessions.json`）；之后可直接在 WebUI 修改配置并保存。
+
+---
+
 ## 生产部署（systemd + Nginx/OpenResty）
 
 仓库的 `deploy/` 目录提供了开箱即用的生产部署模板：

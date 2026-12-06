@@ -1,0 +1,44 @@
+services:
+  # 方式 1（默认）：轻量镜像（不带 agy），挂载宿主机已安装的 agy 与登录态目录
+  agy-acp-proxy:
+    image: ghcr.io/stargazer114/agy-acp-proxy:latest
+    build:
+      context: .
+      target: slim
+    container_name: agy-acp-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8318:8318"
+    environment:
+      - TZ=Asia/Shanghai
+      # 可选：覆盖 config.json 中的鉴权密钥
+      # - AGY_API_KEY=sk-agy-change-me
+    volumes:
+      - ./data:/data
+      # 宿主机 agy 二进制路径（如在 /home/<user>/.local/bin/agy 请按实际路径修改）
+      - /root/.local/bin/agy:/usr/local/bin/agy:ro
+      # 宿主机 agy 登录态目录（必须可写，用于 Token 续期与会话恢复）
+      - /root/.gemini:/root/.gemini
+
+  # 方式 2：自带 agy 环境的完整镜像（宿主机无需安装 agy）
+  # 启动方式：docker compose --profile full up -d agy-acp-proxy-full
+  # 首次登录：docker exec -it agy-acp-proxy-full agy
+  agy-acp-proxy-full:
+    profiles: ["full"]
+    image: ghcr.io/stargazer114/agy-acp-proxy:full
+    build:
+      context: .
+      target: full
+    container_name: agy-acp-proxy-full
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8318:8318"
+    environment:
+      - TZ=Asia/Shanghai
+      # - AGY_API_KEY=sk-agy-change-me
+    volumes:
+      - ./data:/data
+      - agy_gemini_home:/root/.gemini
+
+volumes:
+  agy_gemini_home:

@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+dist
+agy-acp-proxy
+agy-acp-proxy.exe
+config.json
+sessions.json
+sessions.json.tmp
+*.service
+*.log
+data
