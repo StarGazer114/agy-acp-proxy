@@ -58,7 +58,12 @@ func main() {
 		cfg.Debug,
 	)
 	sessionMgr.SetForkCheckpoints(cfg.ForkCheckpoints)
-	sessionMgr.SetRPCacheMode(cfg.RPCacheMode)
+	sessionMgr.SetCheckpointDepth(cfg.CheckpointDepth)
+	sessionMgr.SetRPCacheOptions(session.RPCacheOptions{
+		WarmRegen:          cfg.RPWarmRegen,
+		TailEditContinuity: cfg.RPTailEditContinuity,
+		SystemDriftDelta:   cfg.RPSystemDriftDelta,
+	})
 
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	sessionMgr.StartJanitor(janitorCtx, time.Duration(cfg.JanitorIntervalSeconds)*time.Second)

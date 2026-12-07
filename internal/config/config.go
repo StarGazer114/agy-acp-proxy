@@ -42,7 +42,10 @@ type Config struct {
 	GatewayWorkspaceDir         string            `json:"gateway_workspace_dir"`
 	SessionStorePath            string            `json:"session_store_path"`
 	ForkCheckpoints             bool              `json:"fork_checkpoints"`
-	RPCacheMode                 bool              `json:"rp_cache_mode"`
+	CheckpointDepth             int               `json:"checkpoint_depth"`
+	RPWarmRegen                 bool              `json:"rp_warm_regen"`
+	RPTailEditContinuity        bool              `json:"rp_tail_edit_continuity"`
+	RPSystemDriftDelta          bool              `json:"rp_system_drift_delta"`
 	MaxOpenSessions             int               `json:"max_open_sessions"`
 	IdleCloseTTLSeconds         int               `json:"idle_close_ttl_seconds"`
 	SessionPersistTTLSeconds    int               `json:"session_persist_ttl_seconds"`
@@ -78,7 +81,10 @@ func DefaultConfig() Config {
 		GatewayWorkspaceDir:         DefaultGatewayWorkspace,
 		SessionStorePath:            "./sessions.json",
 		ForkCheckpoints:             true,
-		RPCacheMode:                 true,
+		CheckpointDepth:             5,
+		RPWarmRegen:                 false,
+		RPTailEditContinuity:        false,
+		RPSystemDriftDelta:          false,
 		MaxOpenSessions:             64,
 		IdleCloseTTLSeconds:         1800,
 		SessionPersistTTLSeconds:    86400,
@@ -304,9 +310,24 @@ func applyEnv(cfg *Config) {
 			cfg.ForkCheckpoints = b
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("AGY_RP_CACHE_MODE")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("AGY_CHECKPOINT_DEPTH")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.CheckpointDepth = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGY_RP_WARM_REGEN")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.RPCacheMode = b
+			cfg.RPWarmRegen = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGY_RP_TAIL_EDIT_CONTINUITY")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.RPTailEditContinuity = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGY_RP_SYSTEM_DRIFT_DELTA")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.RPSystemDriftDelta = b
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("AGY_PROMPT_CHUNK_MAX_BYTES")); v != "" {
@@ -347,7 +368,10 @@ func parseFlags(args []string, cfg *Config) error {
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for agent mode")
 	fs.StringVar(&cfg.SessionStorePath, "session-store", cfg.SessionStorePath, "Path to session cache store JSON")
 	fs.BoolVar(&cfg.ForkCheckpoints, "fork-checkpoints", cfg.ForkCheckpoints, "Keep copy-on-write session/fork checkpoints so regenerations and edits hit prefix cache")
-	fs.BoolVar(&cfg.RPCacheMode, "rp-cache-mode", cfg.RPCacheMode, "Enable writing/RP hot-session cache optimizations (in-place warm regenerate, tail-edit continuity, dynamic system/worldbook drift)")
+	fs.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", cfg.CheckpointDepth, "Number of ancestor checkpoints retained per conversation (1-20)")
+	fs.BoolVar(&cfg.RPWarmRegen, "rp-warm-regen", cfg.RPWarmRegen, "Opt-in: reuse hot session for up to 3 regenerations (preserves KV cache, leaves rejected drafts in server history)")
+	fs.BoolVar(&cfg.RPTailEditContinuity, "rp-tail-edit-continuity", cfg.RPTailEditContinuity, "Opt-in: reuse hot session when minor edits (<=35%) are made to the last assistant reply")
+	fs.BoolVar(&cfg.RPSystemDriftDelta, "rp-system-drift-delta", cfg.RPSystemDriftDelta, "Opt-in: reuse hot session on dynamic Lorebook/system changes via line-level diff")
 	fs.IntVar(&cfg.MaxOpenSessions, "max-open-sessions", cfg.MaxOpenSessions, "Maximum concurrent open ACP sessions")
 	fs.IntVar(&cfg.IdleCloseTTLSeconds, "idle-close-ttl", cfg.IdleCloseTTLSeconds, "Idle seconds before calling session/close")
 	fs.IntVar(&cfg.SessionPersistTTLSeconds, "session-persist-ttl", cfg.SessionPersistTTLSeconds, "Seconds to retain persisted session fingerprints")
@@ -385,6 +409,12 @@ func (c *Config) Normalize() {
 		c.GatewayWorkspaceDir = DefaultGatewayWorkspace
 	}
 	c.SessionStorePath = strings.TrimSpace(c.SessionStorePath)
+	if c.CheckpointDepth <= 0 {
+		c.CheckpointDepth = 5
+	}
+	if c.CheckpointDepth > 20 {
+		c.CheckpointDepth = 20
+	}
 	if c.ConfigFilePath == "" {
 		c.ConfigFilePath = "./" + DefaultConfigFileName
 	}

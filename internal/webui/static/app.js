@@ -944,7 +944,10 @@
     $("cfg_gateway_workspace_dir").value = cfg.gateway_workspace_dir || "/tmp/agy-acp-gateway-workspace";
     $("cfg_session_store_path").value = cfg.session_store_path || "./sessions.json";
     $("cfg_fork_checkpoints").checked = cfg.fork_checkpoints !== false;
-    $("cfg_rp_cache_mode").checked = cfg.rp_cache_mode !== false;
+    $("cfg_checkpoint_depth").value = Number.isFinite(cfg.checkpoint_depth) && cfg.checkpoint_depth >= 1 ? cfg.checkpoint_depth : 5;
+    $("cfg_rp_warm_regen").checked = Boolean(cfg.rp_warm_regen);
+    $("cfg_rp_tail_edit_continuity").checked = Boolean(cfg.rp_tail_edit_continuity);
+    $("cfg_rp_system_drift_delta").checked = Boolean(cfg.rp_system_drift_delta);
     $("cfg_max_open_sessions").value = cfg.max_open_sessions || 64;
     $("cfg_idle_close_ttl_seconds").value = cfg.idle_close_ttl_seconds || 1800;
     $("cfg_session_persist_ttl_seconds").value = cfg.session_persist_ttl_seconds || 86400;
@@ -981,7 +984,10 @@
       gateway_workspace_dir: $("cfg_gateway_workspace_dir").value.trim(),
       session_store_path: $("cfg_session_store_path").value.trim(),
       fork_checkpoints: $("cfg_fork_checkpoints").checked,
-      rp_cache_mode: $("cfg_rp_cache_mode").checked,
+      checkpoint_depth: numOr("cfg_checkpoint_depth", 1, 5),
+      rp_warm_regen: $("cfg_rp_warm_regen").checked,
+      rp_tail_edit_continuity: $("cfg_rp_tail_edit_continuity").checked,
+      rp_system_drift_delta: $("cfg_rp_system_drift_delta").checked,
       max_open_sessions: numOr("cfg_max_open_sessions", 1, 64),
       idle_close_ttl_seconds: numOr("cfg_idle_close_ttl_seconds", 1, 1800),
       session_persist_ttl_seconds: numOr("cfg_session_persist_ttl_seconds", 1, 86400),

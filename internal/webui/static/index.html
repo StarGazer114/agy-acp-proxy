@@ -410,11 +410,22 @@
                 <div class="form-grid">
                   <label class="form-field checkbox-row full">
                     <input id="cfg_fork_checkpoints" type="checkbox">
-                    <span>启用分叉检查点缓存：刷新 / 重写最后一句自动命中前缀 (<code>fork_checkpoints</code>)</span>
+                    <span>启用零污染分叉检查点：刷新 / 回退重写时干净分叉，绝不残留废稿 (<code>fork_checkpoints</code>)</span>
+                  </label>
+                  <label class="form-field">检查点保留深度 (<code>checkpoint_depth</code>，1–20)
+                    <input id="cfg_checkpoint_depth" class="input mono" type="number" min="1" max="20">
                   </label>
                   <label class="form-field checkbox-row full">
-                    <input id="cfg_rp_cache_mode" type="checkbox">
-                    <span>启用写文 / RP 热缓存优化：原地热刷新、改尾句续写、动态世界书免重灌 (<code>rp_cache_mode</code>)</span>
+                    <input id="cfg_rp_warm_regen" type="checkbox">
+                    <span>[可选·⚠️残留废稿] 原地热刷新：前 3 次刷卡保当轮 90%+ 缓存，第 4 次切回干净检查点 (<code>rp_warm_regen</code>)</span>
+                  </label>
+                  <label class="form-field checkbox-row full">
+                    <input id="cfg_rp_tail_edit_continuity" type="checkbox">
+                    <span>[可选·⚠️轻微残留] 微调尾句免分叉：改动 ≤35%（如删 OOC 选项）时原地续写，大幅重写自动干净分叉 (<code>rp_tail_edit_continuity</code>)</span>
+                  </label>
+                  <label class="form-field checkbox-row full">
+                    <input id="cfg_rp_system_drift_delta" type="checkbox">
+                    <span>[可选·⚠️增量追加] 动态世界书行级 Diff：仅追加新增条目，建议客户端把世界书/作者注释深度设为 Depth 0 实现零污染原生命中 (<code>rp_system_drift_delta</code>)</span>
                   </label>
                   <label class="form-field">会话存储路径 (<code>session_store_path</code> *重启生效)
                     <input id="cfg_session_store_path" class="input mono" type="text">

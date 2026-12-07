@@ -148,13 +148,16 @@ func computeConvRootHash(mode, cwd string, tools []openai.Tool) string {
 	return computeSystemHash(mode, cwd, "__conv_root__", tools)
 }
 
-var volatileTimeLineRe = regexp.MustCompile(`(?im)^\s*(?:current\s+(?:local\s+)?(?:date|time|datetime)|the\s+current\s+(?:local\s+)?time\s+is|today(?:'s)?\s+date|当前(?:本地)?(?:时间|日期)|现在时间)\s*[:：].*$`)
+var (
+	volatileSystemMetaLineRe = regexp.MustCompile(`(?im)^\s*(?:current\s+(?:local\s+)?(?:date|time|datetime)|the\s+current\s+(?:local\s+)?time\s+is|today(?:'s)?\s+date|date|message\s+count|turn|chat\s+id|session\s+id|当前(?:本地)?(?:时间|日期)|现在时间|对话轮数)\s*[:：].*$`)
+	htmlCommentRe            = regexp.MustCompile(`(?s)<!--.*?-->`)
+)
 
-// normalizeSystemForHash normalizes line endings and strips volatile clock/date lines
-// injected by RP/chat clients so ticking timestamps do not invalidate the entire session cache.
+// normalizeSystemForHash normalizes line endings and strips volatile clock/date/counter lines
+// injected by RP/chat clients so ticking metadata does not invalidate the entire session cache.
 func normalizeSystemForHash(s string) string {
 	norm := normalizeMultilineText(s)
-	norm = volatileTimeLineRe.ReplaceAllString(norm, "")
+	norm = volatileSystemMetaLineRe.ReplaceAllString(norm, "")
 	return strings.TrimSpace(norm)
 }
 
@@ -214,6 +217,7 @@ func canonicalMessageDigest(msg openai.ChatMessage) string {
 				if role == "assistant" {
 					txt = StripThinkBlocks(txt)
 				}
+				txt = htmlCommentRe.ReplaceAllString(txt, "")
 				txt = normalizeMultilineText(txt)
 				if txt != "" {
 					normParts = append(normParts, canonPart{
@@ -247,13 +251,14 @@ func canonicalMessageDigest(msg openai.ChatMessage) string {
 }
 
 // StripThinkBlocks removes leading `<think>...</think>`, `<thinking>...</thinking>`,
-// and `<thought>...</thought>` blocks commonly prepended to assistant replies.
+// `<thought>...</thought>`, and `<reasoning>...</reasoning>` blocks commonly prepended to assistant replies.
 func StripThinkBlocks(s string) string {
 	cur := s
 	tagPairs := [][2]string{
 		{"<think>", "</think>"},
 		{"<thinking>", "</thinking>"},
 		{"<thought>", "</thought>"},
+		{"<reasoning>", "</reasoning>"},
 	}
 	for {
 		trimmed := strings.TrimSpace(cur)

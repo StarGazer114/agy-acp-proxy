@@ -25,7 +25,16 @@ const (
 	defaultCheckpointDepth    = 5
 	defaultMaxSiblingBranches = 6
 	defaultMaxInPlaceRegens   = 3
+	defaultMaxTailEditRatio   = 0.35
 )
+
+// RPCacheOptions controls optional writing/RP warm-cache heuristics.
+// All options default to false for strict zero-pollution context handling.
+type RPCacheOptions struct {
+	WarmRegen          bool // Reuse hot session_id for up to 3 consecutive regenerations (leaves rejected drafts in server history).
+	TailEditContinuity bool // Reuse hot session_id when user makes minor edits (<=35%) to the last assistant reply before continuing.
+	SystemDriftDelta   bool // Reuse hot session_id when dynamic Lorebook/World-Info system prompt changes, injecting a line-level diff.
+}
 
 type matchKind int
 
@@ -135,9 +144,10 @@ type SessionRecord struct {
 	TotalLatencyMs  int64       `json:"total_latency_ms"`
 	LastLatencyMs   int64       `json:"last_latency_ms"`
 
-	turnMu        sync.Mutex
-	inFlight      bool
-	inPlaceRegens int
+	turnMu            sync.Mutex
+	inFlight          bool
+	inPlaceRegens     int
+	lastAssistantText string
 }
 
 // HeadHash returns the latest cumulative hash committed to this session.
@@ -200,7 +210,8 @@ type Manager struct {
 	persistTTL          time.Duration
 	recentRequestsLimit int
 	forkCheckpoints     bool
-	rpCacheMode         bool
+	checkpointDepth     int
+	rpCacheOpts         RPCacheOptions
 	debug               bool
 
 	mu            sync.RWMutex
@@ -227,6 +238,7 @@ func NewManager(
 		idleCloseTTL:        idleCloseTTL,
 		persistTTL:          persistTTL,
 		recentRequestsLimit: 100,
+		checkpointDepth:     defaultCheckpointDepth,
 		debug:               debug,
 		sessions:            map[string]*SessionRecord{},
 		explicitIndex:       map[string]string{},
@@ -248,11 +260,22 @@ func (m *Manager) SetForkCheckpoints(enabled bool) {
 	m.mu.Unlock()
 }
 
-// SetRPCacheMode enables or disables writing/RP warm-cache optimizations
-// (in-place warm regenerate, tail-edit continuation, and dynamic system prompt drift tolerance).
-func (m *Manager) SetRPCacheMode(enabled bool) {
+// SetCheckpointDepth configures how many ancestor checkpoints to retain per conversation lineage.
+func (m *Manager) SetCheckpointDepth(depth int) {
+	if depth < 1 {
+		depth = 1
+	} else if depth > 20 {
+		depth = 20
+	}
 	m.mu.Lock()
-	m.rpCacheMode = enabled
+	m.checkpointDepth = depth
+	m.mu.Unlock()
+}
+
+// SetRPCacheOptions configures optional writing/RP warm-cache heuristics.
+func (m *Manager) SetRPCacheOptions(opts RPCacheOptions) {
+	m.mu.Lock()
+	m.rpCacheOpts = opts
 	m.mu.Unlock()
 }
 
@@ -371,8 +394,8 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 		return bestActive, bestActiveLen, matchExact
 	}
 
-	// Priority 2: Writing/RP warm-cache optimizations on hot open sessions (preserves 90%+ server KV cache).
-	if m.rpCacheMode {
+	// Priority 2: Optional writing/RP warm-cache heuristics (each individually opt-in, default false for zero pollution).
+	if m.rpCacheOpts.SystemDriftDelta {
 		// 2a. Dynamic system prompt drift (e.g. Lorebook / World Info / Author's Note changed while full history [0..N-1] matches).
 		var bestDrift *SessionRecord
 		bestDriftLen := 0
@@ -390,7 +413,9 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 			bestDrift.inFlight = true
 			return bestDrift, bestDriftLen, matchSystemDrift
 		}
+	}
 
+	if m.rpCacheOpts.WarmRegen {
 		// 2b. Warm in-place regenerate / last-user-edit (up to defaultMaxInPlaceRegens consecutive retries).
 		var bestRegen *SessionRecord
 		bestRegenLen := 0
@@ -398,7 +423,7 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 			if s.inFlight || s.IsCheckpoint || !s.OpenInACP || s.inPlaceRegens >= defaultMaxInPlaceRegens {
 				continue
 			}
-			if matchesWarmRegen(s, fp) {
+			if matchesWarmRegen(s, fp, m.rpCacheOpts.SystemDriftDelta) {
 				l := len(s.MsgHashes)
 				if l > bestRegenLen || (l == bestRegenLen && bestRegen != nil && s.LastUsedAt.After(bestRegen.LastUsedAt)) {
 					bestRegen = s
@@ -410,15 +435,17 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 			bestRegen.inFlight = true
 			return bestRegen, len(fp.ConvMessages) - 1, matchWarmRegen
 		}
+	}
 
-		// 2c. Tail-edit continuation: user edited AI's last reply (e.g. removed OOC options or fixed wording) and continued.
+	if m.rpCacheOpts.TailEditContinuity {
+		// 2c. Tail-edit continuation: user made minor edits (<=35%) to AI's last reply (e.g. removed OOC options) and continued.
 		var bestTail *SessionRecord
 		bestTailLen := 0
 		for _, s := range m.sessions {
 			if s.inFlight || s.IsCheckpoint || !s.OpenInACP {
 				continue
 			}
-			if matchesTailEdit(s, fp) {
+			if matchesTailEdit(s, fp, m.rpCacheOpts.SystemDriftDelta) {
 				l := len(s.MsgHashes)
 				if l > bestTailLen || (l == bestTailLen && bestTail != nil && s.LastUsedAt.After(bestTail.LastUsedAt)) {
 					bestTail = s
@@ -462,7 +489,7 @@ func matchesConvPrefix(s *SessionRecord, fp *RequestFingerprint) bool {
 
 // matchesWarmRegen checks if incoming request has length N-1 (regenerating last assistant reply
 // or editing the last user message) while matching all prior turns [0..N-3].
-func matchesWarmRegen(s *SessionRecord, fp *RequestFingerprint) bool {
+func matchesWarmRegen(s *SessionRecord, fp *RequestFingerprint, allowSystemDrift bool) bool {
 	n := len(s.MsgHashes)
 	if n < 4 || len(fp.ConvMessages) != n-1 {
 		return false
@@ -470,26 +497,62 @@ func matchesWarmRegen(s *SessionRecord, fp *RequestFingerprint) bool {
 	if s.SystemHash == fp.SystemHash {
 		return fp.Hashes[n-3] == s.MsgHashes[n-3]
 	}
-	if len(s.ConvHashes) == n && len(fp.ConvHashes) == n-1 {
+	if allowSystemDrift && len(s.ConvHashes) == n && len(fp.ConvHashes) == n-1 {
 		return fp.ConvHashes[n-3] == s.ConvHashes[n-3]
 	}
 	return false
 }
 
 // matchesTailEdit checks if incoming request continues past length N (len > N) while matching
-// [0..N-2] (meaning only the immediately preceding assistant reply at index N-1 was edited).
-func matchesTailEdit(s *SessionRecord, fp *RequestFingerprint) bool {
+// [0..N-2] (meaning only the immediately preceding assistant reply at index N-1 was edited),
+// and enforces a <=35% edit-ratio guard so major plot rewrites fall back cleanly to a checkpoint fork.
+func matchesTailEdit(s *SessionRecord, fp *RequestFingerprint, allowSystemDrift bool) bool {
 	n := len(s.MsgHashes)
 	if n < 4 || len(fp.ConvMessages) <= n {
 		return false
 	}
+	prefixMatched := false
 	if s.SystemHash == fp.SystemHash {
-		return fp.Hashes[n-2] == s.MsgHashes[n-2]
+		prefixMatched = fp.Hashes[n-2] == s.MsgHashes[n-2]
+	} else if allowSystemDrift && len(s.ConvHashes) == n && len(fp.ConvHashes) > n {
+		prefixMatched = fp.ConvHashes[n-2] == s.ConvHashes[n-2]
 	}
-	if len(s.ConvHashes) == n && len(fp.ConvHashes) > n {
-		return fp.ConvHashes[n-2] == s.ConvHashes[n-2]
+	if !prefixMatched {
+		return false
 	}
-	return false
+	if s.lastAssistantText != "" {
+		revised := normalizeMultilineText(StripThinkBlocks(fp.ConvMessages[n-1].ExtractPlainText()))
+		if tailEditChangeRatio(s.lastAssistantText, revised) > defaultMaxTailEditRatio {
+			return false
+		}
+	}
+	return true
+}
+
+// tailEditChangeRatio estimates how much of orig changed in revised using common prefix + suffix runes.
+func tailEditChangeRatio(orig, revised string) float64 {
+	a := []rune(orig)
+	b := []rune(revised)
+	maxLen := len(a)
+	if len(b) > maxLen {
+		maxLen = len(b)
+	}
+	if maxLen == 0 {
+		return 0
+	}
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(a)-prefix && suffix < len(b)-prefix && a[len(a)-1-suffix] == b[len(b)-1-suffix] {
+		suffix++
+	}
+	unchanged := prefix + suffix
+	if unchanged >= maxLen {
+		return 0
+	}
+	return float64(maxLen-unchanged) / float64(maxLen)
 }
 
 func (m *Manager) activateCandidate(
@@ -550,7 +613,7 @@ func (m *Manager) activateCandidate(
 		return nil, err
 	}
 
-	delta := buildRPDeltaMessages(kind, matchedCount, len(s.MsgHashes), s.SystemHash != fp.SystemHash, fp)
+	delta := buildRPDeltaMessages(kind, matchedCount, len(s.MsgHashes), s.SystemHash != fp.SystemHash, s.SystemPrompt, fp)
 
 	m.mu.Lock()
 	s.ModelID = effectiveModel
@@ -592,16 +655,60 @@ func makeSyntheticUserMessage(text string) openai.ChatMessage {
 	}
 }
 
-func buildRPDeltaMessages(kind matchKind, matchedCount, prevLen int, systemChanged bool, fp *RequestFingerprint) []openai.ChatMessage {
+func buildSystemDriftNote(oldSys, newSys string) string {
+	trimmedNew := strings.TrimSpace(newSys)
+	if trimmedNew == "" {
+		return ""
+	}
+	if diff, ok := diffSystemLines(oldSys, trimmedNew); ok {
+		return "[Updated World/System Entries] Apply these newly added or updated instructions/lorebook entries going forward without acknowledging this note:\n\n" + diff
+	}
+	return "[Updated System/World Instructions] Apply these updated instructions/lorebook context going forward without acknowledging this note:\n\n" + trimmedNew
+}
+
+// diffSystemLines returns newly added/changed non-empty lines from newSys that were not present
+// in oldSys when those additions account for <50% of newSys (avoiding re-sending full character cards).
+func diffSystemLines(oldSys, newSys string) (string, bool) {
+	normOld := normalizeSystemForHash(oldSys)
+	normNew := normalizeSystemForHash(newSys)
+	if normOld == "" || normNew == "" {
+		return "", false
+	}
+	oldSet := make(map[string]struct{})
+	for _, line := range strings.Split(normOld, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			oldSet[t] = struct{}{}
+		}
+	}
+	var added []string
+	for _, line := range strings.Split(normNew, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if _, exists := oldSet[t]; !exists {
+			added = append(added, line)
+		}
+	}
+	if len(added) == 0 {
+		return "", false
+	}
+	diffText := strings.Join(added, "\n")
+	if len(diffText)*2 >= len(normNew) {
+		return "", false
+	}
+	return diffText, true
+}
+
+func buildRPDeltaMessages(kind matchKind, matchedCount, prevLen int, systemChanged bool, prevSystem string, fp *RequestFingerprint) []openai.ChatMessage {
 	prependSystemUpdate := func(msgs []openai.ChatMessage) []openai.ChatMessage {
 		if !systemChanged {
 			return msgs
 		}
-		sys := strings.TrimSpace(fp.UserSystemPrompt)
-		if sys == "" {
+		note := buildSystemDriftNote(prevSystem, fp.UserSystemPrompt)
+		if note == "" {
 			return msgs
 		}
-		note := "[Updated System/World Instructions] Apply these updated instructions/lorebook context going forward without acknowledging this note:\n\n" + sys
 		out := make([]openai.ChatMessage, 0, len(msgs)+1)
 		out = append(out, makeSyntheticUserMessage(note))
 		out = append(out, msgs...)
@@ -627,8 +734,7 @@ func buildRPDeltaMessages(kind matchKind, matchedCount, prevLen int, systemChang
 
 	case matchSystemDrift:
 		out := make([]openai.ChatMessage, 0, 1+(len(fp.ConvMessages)-matchedCount))
-		if sys := strings.TrimSpace(fp.UserSystemPrompt); sys != "" {
-			note := "[Updated System/World Instructions] Apply these updated instructions/lorebook context going forward without acknowledging this note:\n\n" + sys
+		if note := buildSystemDriftNote(prevSystem, fp.UserSystemPrompt); note != "" {
 			out = append(out, makeSyntheticUserMessage(note))
 		}
 		out = append(out, fp.ConvMessages[matchedCount:]...)
@@ -921,6 +1027,7 @@ func (m *Manager) CommitTurnWithUsage(
 
 	s.SystemHash = turn.Fingerprint.SystemHash
 	s.SystemPrompt = turn.Fingerprint.UserSystemPrompt
+	s.lastAssistantText = normalizeMultilineText(StripThinkBlocks(assistantText))
 	s.MsgHashes = newHashes
 	s.ConvHashes = newConvHashes
 	s.LastUsedAt = now
@@ -1039,6 +1146,10 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 	}
 
 	// 3. Enforce max ancestor checkpoint depth along the lineage chain.
+	maxDepth := m.checkpointDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultCheckpointDepth
+	}
 	curID := parentID
 	depth := 1
 	visited := map[string]bool{committed.SessionID: true}
@@ -1049,7 +1160,7 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 			break
 		}
 		nextID := anc.ParentSessionID
-		if depth > defaultCheckpointDepth && !anc.inFlight {
+		if depth > maxDepth && !anc.inFlight {
 			if anc.OpenInACP {
 				toClose = append(toClose, anc.SessionID)
 				anc.OpenInACP = false
@@ -1200,7 +1311,13 @@ func (m *Manager) evictIfNeeded(ctx context.Context) error {
 		m.mu.Unlock()
 		return nil
 	}
+	// Protect multi-turn writing/RP sessions from eviction by 1-turn utility calls (title gen, summaries).
 	sort.Slice(openIdle, func(i, j int) bool {
+		shortI := len(openIdle[i].MsgHashes) <= 2
+		shortJ := len(openIdle[j].MsgHashes) <= 2
+		if shortI != shortJ {
+			return shortI
+		}
 		return openIdle[i].LastUsedAt.Before(openIdle[j].LastUsedAt)
 	})
 	victim := openIdle[0]

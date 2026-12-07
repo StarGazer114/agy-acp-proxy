@@ -155,18 +155,18 @@ func TestRPSystemNormalizationAndConvHashes(t *testing.T) {
 	req1 := &openai.ChatCompletionRequest{
 		Model: "gemini-4-neon-high",
 		Messages: []openai.ChatMessage{
-			{Role: "system", Content: json.RawMessage(`"You are a novelist.\r\nCurrent Time: 2026-12-08 00:01:02\r\n当前日期：2026年12月08日\r\nWrite vividly.   "`)},
-			{Role: "user", Content: json.RawMessage(`"Chapter 1\r\nBegin."`)},
-			{Role: "assistant", Content: json.RawMessage(`"<thought>plan plot</thought>\n\nThe rain fell.  "`)},
+			{Role: "system", Content: json.RawMessage(`"You are a novelist.\r\nCurrent Time: 2026-12-08 00:01:02\r\nMessage count: 3\r\nChat ID: abc-1\r\n当前日期：2026年12月08日\r\nWrite vividly.   "`)},
+			{Role: "user", Content: json.RawMessage(`"Chapter 1\r\n<!-- hidden note -->Begin."`)},
+			{Role: "assistant", Content: json.RawMessage(`"<thought>plan plot</thought>\n\nThe rain fell.  <!-- meta -->"`)},
 			{Role: "user", Content: json.RawMessage(`"Continue"`)},
 		},
 	}
 	req2 := &openai.ChatCompletionRequest{
 		Model: "gemini-4-neon-high",
 		Messages: []openai.ChatMessage{
-			{Role: "system", Content: json.RawMessage(`"You are a novelist.\nCurrent Time: 2026-12-08 00:05:59\n当前日期：2026年12月09日\nWrite vividly."`)},
+			{Role: "system", Content: json.RawMessage(`"You are a novelist.\nCurrent Time: 2026-12-08 00:05:59\nMessage count: 5\nChat ID: abc-2\n当前日期：2026年12月09日\nWrite vividly."`)},
 			{Role: "user", Content: json.RawMessage(`"Chapter 1\nBegin."`)},
-			{Role: "assistant", Content: json.RawMessage(`"<THINKING>different thought</THINKING>\nThe rain fell."`)},
+			{Role: "assistant", Content: json.RawMessage(`"<REASONING>different thought</REASONING>\nThe rain fell."`)},
 			{Role: "user", Content: json.RawMessage(`"Continue"`)},
 		},
 	}

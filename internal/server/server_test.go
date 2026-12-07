@@ -1314,7 +1314,10 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	cfg.WorkspaceDir = tmpDir
 	cfg.GatewayWorkspaceDir = filepath.Join(tmpDir, "gw")
 	cfg.ForkCheckpoints = true
-	cfg.RPCacheMode = true
+	cfg.CheckpointDepth = 5
+	cfg.RPWarmRegen = true
+	cfg.RPTailEditContinuity = true
+	cfg.RPSystemDriftDelta = true
 
 	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
 	defer acpClient.Close()
@@ -1323,13 +1326,18 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 		t.Fatalf("NewManager failed: %v", err)
 	}
 	mgr.SetForkCheckpoints(true)
-	mgr.SetRPCacheMode(true)
+	mgr.SetCheckpointDepth(5)
+	mgr.SetRPCacheOptions(session.RPCacheOptions{
+		WarmRegen:          true,
+		TailEditContinuity: true,
+		SystemDriftDelta:   true,
+	})
 
 	srv := New(cfg, os.Args[0], acpClient, mgr)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	sysBase := "You are an RP narrator.\nCurrent Time: 2026-12-08 00:00:01"
+	sysBase := "You are an RP narrator.\nRule 1: Write rich atmospheric prose.\nRule 2: Keep characters strictly in-character.\nRule 3: Never break immersion.\nCurrent Time: 2026-12-08 00:00:01"
 
 	// Turn 1 (MISS) -> S1 has 2 messages.
 	r1, h1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
@@ -1346,7 +1354,7 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	a1 := *r1.Choices[0].Message.Content
 
 	// Turn 2 (HIT on S1, with volatile clock change in system prompt) -> S1 has 4 messages + backup checkpoint at 2.
-	sysTick := "You are an RP narrator.\nCurrent Time: 2026-12-08 00:03:45"
+	sysTick := "You are an RP narrator.\nRule 1: Write rich atmospheric prose.\nRule 2: Keep characters strictly in-character.\nRule 3: Never break immersion.\nCurrent Time: 2026-12-08 00:03:45"
 	r2, h2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1362,7 +1370,7 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	}
 	_ = r2
 
-	// Warm Regenerate #1, #2, #3 of Turn 2 -> must stay on SAME warm session sid1 (HIT) to keep upstream KV cache!
+	// Warm Regenerate #1, #2, #3 of Turn 2 -> must stay on SAME warm session sid1 (HIT) when RPWarmRegen is enabled.
 	regenReq := openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1389,9 +1397,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	}
 	a2 := *rRegen4.Choices[0].Message.Content
 
-	// Tail-Edit Continuation: user edits AI's last reply (e.g. removes OOC options) and continues on Turn 3.
-	// Must stay on SAME warm session sid2 (HIT) instead of forking!
-	editedA2 := a2 + " [edited by user]"
+	// Minor Tail-Edit Continuation (<=35% change): user trims/tweaks end of AI reply -> stays HIT on sid2.
+	editedA2 := a2 + " [ok]"
 	r3, h3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
@@ -1404,15 +1411,14 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 		},
 	}, nil)
 	if h3.Get("X-AGY-Cache-Status") != session.CacheStatusHit || h3.Get("X-AGY-Session-Id") != sid2 {
-		t.Fatalf("tail-edit continuation expected HIT on same session %s, got status=%s sid=%s",
+		t.Fatalf("minor tail-edit continuation expected HIT on same session %s, got status=%s sid=%s",
 			sid2, h3.Get("X-AGY-Cache-Status"), h3.Get("X-AGY-Session-Id"))
 	}
 	a3 := *r3.Choices[0].Message.Content
 
-	// Dynamic System / Lorebook Drift: World Info changes in system prompt on Turn 4.
-	// Must stay on SAME warm session sid2 (HIT) instead of cold MISS!
-	sysLorebook := "You are an RP narrator.\n[World Info: A mysterious stranger enters the tavern.]"
-	_, h4 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+	// Dynamic System / Lorebook Drift: small World Info line added -> stays HIT on sid2 and sends line-level diff!
+	sysLorebook := "You are an RP narrator.\nRule 1: Write rich atmospheric prose.\nRule 2: Keep characters strictly in-character.\nRule 3: Never break immersion.\n[World Info: Stranger enters.]"
+	r4, h4 := postChat(t, ts.URL, openai.ChatCompletionRequest{
 		Model: "gemini-4-hydrogen-low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
@@ -1429,14 +1435,59 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 		t.Fatalf("lorebook system drift expected HIT on same session %s, got status=%s sid=%s",
 			sid2, h4.Get("X-AGY-Cache-Status"), h4.Get("X-AGY-Session-Id"))
 	}
+	a4 := *r4.Choices[0].Message.Content
 
-	// Inspect mock ACP prompt log to verify synthetic RP delta instructions were sent.
+	// Normal Turn 5 on sysLorebook -> HIT on sid2, and saves a clean backup checkpoint with sysLorebook at 8 messages.
+	_, h5Normal := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
+			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a1))},
+			{Role: "user", Content: json.RawMessage(`"Scene 2: talk to the innkeeper"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(editedA2))},
+			{Role: "user", Content: json.RawMessage(`"Scene 3: order an ale"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a3))},
+			{Role: "user", Content: json.RawMessage(`"Scene 4: glance at the stranger"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a4))},
+			{Role: "user", Content: json.RawMessage(`"Scene 5: ask the stranger their name"`)},
+		},
+	}, nil)
+	if h5Normal.Get("X-AGY-Cache-Status") != session.CacheStatusHit || h5Normal.Get("X-AGY-Session-Id") != sid2 {
+		t.Fatalf("turn 5 expected HIT on %s, got status=%s sid=%s",
+			sid2, h5Normal.Get("X-AGY-Cache-Status"), h5Normal.Get("X-AGY-Session-Id"))
+	}
+
+	// Major Tail-Edit (>35% complete plot rewrite of Turn 5 reply) -> guard rejects in-place edit and falls back cleanly to FORKED!
+	_, h6 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen-low",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
+			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a1))},
+			{Role: "user", Content: json.RawMessage(`"Scene 2: talk to the innkeeper"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(editedA2))},
+			{Role: "user", Content: json.RawMessage(`"Scene 3: order an ale"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a3))},
+			{Role: "user", Content: json.RawMessage(`"Scene 4: glance at the stranger"`)},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(a4))},
+			{Role: "user", Content: json.RawMessage(`"Scene 5: ask the stranger their name"`)},
+			{Role: "assistant", Content: json.RawMessage(`"COMPLETELY REWRITTEN ALTERNATE TIMELINE WHERE EVERYONE LEAVES THE CITY IMMEDIATELY"`)},
+			{Role: "user", Content: json.RawMessage(`"Scene 6: board the airship"`)},
+		},
+	}, nil)
+	if h6.Get("X-AGY-Cache-Status") != session.CacheStatusForked {
+		t.Fatalf("major >35%% tail rewrite should fall back to clean FORKED, got status=%s sid=%s",
+			h6.Get("X-AGY-Cache-Status"), h6.Get("X-AGY-Session-Id"))
+	}
+
+	// Inspect mock ACP prompt log to verify synthetic markers including line-level diff marker.
 	logBytes, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("read mock log: %v", err)
 	}
 	logText := string(logBytes)
-	for _, marker := range []string{"[Revision Request]", "[Continuity Note]", "[Updated System/World Instructions]"} {
+	for _, marker := range []string{"[Revision Request]", "[Continuity Note]", "[Updated World/System Entries]"} {
 		if !strings.Contains(logText, marker) {
 			t.Fatalf("expected mock ACP prompt log to contain %q", marker)
 		}

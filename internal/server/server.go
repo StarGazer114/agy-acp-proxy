@@ -636,7 +636,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			updated.Debug,
 		)
 		s.sessionMgr.SetForkCheckpoints(updated.ForkCheckpoints)
-		s.sessionMgr.SetRPCacheMode(updated.RPCacheMode)
+		s.sessionMgr.SetCheckpointDepth(updated.CheckpointDepth)
+		s.sessionMgr.SetRPCacheOptions(session.RPCacheOptions{
+			WarmRegen:          updated.RPWarmRegen,
+			TailEditContinuity: updated.RPTailEditContinuity,
+			SystemDriftDelta:   updated.RPSystemDriftDelta,
+		})
 
 		restartRequired := updated.ListenAddr != cur.ListenAddr ||
 			updated.AgyBin != cur.AgyBin ||
