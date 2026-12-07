@@ -54,6 +54,9 @@ func New(cfg config.Config, agyBin string, acpClient *acp.Client, sessionMgr *se
 		_, err := s.acpClient.ListModels(ctx)
 		return err
 	})
+	if strings.TrimSpace(agyBin) != "" {
+		s.quotaFetcher.SetAgyBinary(agyBin)
+	}
 	if cfg.WebUIEnabled {
 		s.uiHandler = webui.NewHandler(cfg.WebUIBasePath)
 	}
@@ -475,6 +478,13 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	snap := s.quotaFetcher.Fetch(ctx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, force)
+	if snap.Account.TierName == "" {
+		_, _, cat := s.acpClient.Status()
+		if cat.Tier != nil {
+			snap.Account.TierID = cat.Tier.ID
+			snap.Account.TierName = cat.Tier.Name
+		}
+	}
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -626,6 +636,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			updated.Debug,
 		)
 		s.sessionMgr.SetForkCheckpoints(updated.ForkCheckpoints)
+		s.sessionMgr.SetRPCacheMode(updated.RPCacheMode)
 
 		restartRequired := updated.ListenAddr != cur.ListenAddr ||
 			updated.AgyBin != cur.AgyBin ||

@@ -150,3 +150,67 @@ func TestBranchingDivergenceDetected(t *testing.T) {
 		t.Fatalf("expected diverging hashes when earlier message is edited")
 	}
 }
+
+func TestRPSystemNormalizationAndConvHashes(t *testing.T) {
+	req1 := &openai.ChatCompletionRequest{
+		Model: "gemini-4-neon-high",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"You are a novelist.\r\nCurrent Time: 2026-12-08 00:01:02\r\n当前日期：2026年12月08日\r\nWrite vividly.   "`)},
+			{Role: "user", Content: json.RawMessage(`"Chapter 1\r\nBegin."`)},
+			{Role: "assistant", Content: json.RawMessage(`"<thought>plan plot</thought>\n\nThe rain fell.  "`)},
+			{Role: "user", Content: json.RawMessage(`"Continue"`)},
+		},
+	}
+	req2 := &openai.ChatCompletionRequest{
+		Model: "gemini-4-neon-high",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"You are a novelist.\nCurrent Time: 2026-12-08 00:05:59\n当前日期：2026年12月09日\nWrite vividly."`)},
+			{Role: "user", Content: json.RawMessage(`"Chapter 1\nBegin."`)},
+			{Role: "assistant", Content: json.RawMessage(`"<THINKING>different thought</THINKING>\nThe rain fell."`)},
+			{Role: "user", Content: json.RawMessage(`"Continue"`)},
+		},
+	}
+	fp1, err := SplitAndFingerprint("gateway", "/tmp/gw", req1)
+	if err != nil {
+		t.Fatalf("fp1 error: %v", err)
+	}
+	fp2, err := SplitAndFingerprint("gateway", "/tmp/gw", req2)
+	if err != nil {
+		t.Fatalf("fp2 error: %v", err)
+	}
+	if fp1.SystemHash != fp2.SystemHash {
+		t.Fatalf("volatile clock/date lines should not change SystemHash: %s vs %s", fp1.SystemHash, fp2.SystemHash)
+	}
+	for i := range fp1.Hashes {
+		if fp1.Hashes[i] != fp2.Hashes[i] {
+			t.Fatalf("normalized Hashes[%d] mismatch: %s vs %s", i, fp1.Hashes[i], fp2.Hashes[i])
+		}
+		if fp1.ConvHashes[i] != fp2.ConvHashes[i] {
+			t.Fatalf("normalized ConvHashes[%d] mismatch: %s vs %s", i, fp1.ConvHashes[i], fp2.ConvHashes[i])
+		}
+	}
+
+	// Real Lorebook/World Info change updates SystemHash & Hashes, but keeps ConvHashes identical.
+	req3 := &openai.ChatCompletionRequest{
+		Model: "gemini-4-neon-high",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"You are a novelist.\n[World Info: Alice entered the tavern.]\nWrite vividly."`)},
+			{Role: "user", Content: json.RawMessage(`"Chapter 1\nBegin."`)},
+			{Role: "assistant", Content: json.RawMessage(`"The rain fell."`)},
+			{Role: "user", Content: json.RawMessage(`"Continue"`)},
+		},
+	}
+	fp3, err := SplitAndFingerprint("gateway", "/tmp/gw", req3)
+	if err != nil {
+		t.Fatalf("fp3 error: %v", err)
+	}
+	if fp3.SystemHash == fp1.SystemHash {
+		t.Fatalf("expected Lorebook update to change SystemHash")
+	}
+	if fp3.Hashes[1] == fp1.Hashes[1] {
+		t.Fatalf("expected Hashes to differ when SystemHash changed")
+	}
+	if fp3.ConvHashes[1] != fp1.ConvHashes[1] {
+		t.Fatalf("expected ConvHashes[1] to stay identical despite Lorebook update: %s vs %s", fp3.ConvHashes[1], fp1.ConvHashes[1])
+	}
+}

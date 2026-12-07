@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -116,6 +117,7 @@ type Snapshot struct {
 type Fetcher struct {
 	endpoint   string
 	tokenPath  string
+	agyBin     string
 	userAgent  string
 	httpClient *http.Client
 	refreshFn  func(context.Context) error
@@ -123,6 +125,14 @@ type Fetcher struct {
 	mu       sync.Mutex
 	cached   *Snapshot
 	cachedAt time.Time
+}
+
+// SetAgyBinary configures the local `agy` executable so quota queries can use `agy usage --json`
+// directly (which includes both Gemini and Claude weekly + 5h limits).
+func (f *Fetcher) SetAgyBinary(binPath string) {
+	f.mu.Lock()
+	f.agyBin = strings.TrimSpace(binPath)
+	f.mu.Unlock()
 }
 
 // NewFetcher creates a quota Fetcher targeting endpoint using tokenPath and optional token refresh callback.
@@ -232,6 +242,22 @@ func emptySnapshot(ttlSec int) Snapshot {
 
 func (f *Fetcher) fetchLive(ctx context.Context, ttlSec int) Snapshot {
 	snap := emptySnapshot(ttlSec)
+
+	f.mu.Lock()
+	agyBin := f.agyBin
+	f.mu.Unlock()
+
+	if agyBin != "" {
+		if cliSnap, err := f.fetchViaCLI(ctx, agyBin, ttlSec); err == nil {
+			if tf, expired, rErr := f.readTokenFile(); rErr == nil {
+				cliSnap.Account.Email = strings.TrimSpace(tf.Email)
+				cliSnap.Account.AuthMethod = strings.TrimSpace(tf.AuthMethod)
+				cliSnap.Account.TokenExpiry = strings.TrimSpace(tf.Token.Expiry)
+				cliSnap.Account.TokenExpired = expired
+			}
+			return cliSnap
+		}
+	}
 
 	tf, expired, err := f.readTokenFile()
 	if err != nil {
@@ -375,6 +401,93 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body)
+}
+
+type agyUsageCLIOutput struct {
+	Status  string `json:"status"`
+	Command struct {
+		Name string `json:"name"`
+		Data struct {
+			Description string `json:"description"`
+			Groups      []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Buckets     []struct {
+					ID                string  `json:"id"`
+					Name              string  `json:"name"`
+					Description       string  `json:"description"`
+					Window            string  `json:"window"`
+					RemainingFraction float64 `json:"remaining_fraction"`
+					ResetTime         string  `json:"reset_time"`
+				} `json:"buckets"`
+			} `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+func (f *Fetcher) fetchViaCLI(ctx context.Context, agyBin string, ttlSec int) (Snapshot, error) {
+	cmd := exec.CommandContext(ctx, agyBin, "usage", "--json")
+	out, err := cmd.Output()
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("agy usage --json failed: %w", err)
+	}
+	snap, err := ParseCLIUsageJSON(out)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap.CacheTTLSeconds = ttlSec
+	return snap, nil
+}
+
+// ParseCLIUsageJSON parses the JSON output of `agy usage --json` into a normalized Snapshot.
+func ParseCLIUsageJSON(raw []byte) (Snapshot, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if idx := bytes.IndexByte(trimmed, '{'); idx > 0 {
+		trimmed = trimmed[idx:]
+	}
+	var parsed agyUsageCLIOutput
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return Snapshot{}, fmt.Errorf("decode agy usage JSON: %w", err)
+	}
+	if len(parsed.Command.Data.Groups) == 0 {
+		return Snapshot{}, fmt.Errorf("agy usage returned no quota groups")
+	}
+
+	snap := emptySnapshot(0)
+	snap.Available = true
+	snap.Description = parsed.Command.Data.Description
+	snap.Groups = make([]QuotaGroup, 0, len(parsed.Command.Data.Groups))
+	for _, g := range parsed.Command.Data.Groups {
+		qg := QuotaGroup{
+			DisplayName: g.Name,
+			Description: g.Description,
+			Buckets:     make([]QuotaBucket, 0, len(g.Buckets)),
+		}
+		for _, b := range g.Buckets {
+			qg.Buckets = append(qg.Buckets, QuotaBucket{
+				BucketID:          b.ID,
+				DisplayName:       b.Name,
+				Window:            b.Window,
+				RemainingFraction: b.RemainingFraction,
+				RemainingPercent:  roundPercent(b.RemainingFraction),
+				ResetTime:         normalizeResetTime(b.ResetTime),
+				Description:       b.Description,
+			})
+		}
+		snap.Groups = append(snap.Groups, qg)
+	}
+	return snap, nil
+}
+
+func normalizeResetTime(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil && t.Year() <= 1971 {
+		return ""
+	}
+	return s
 }
 
 func (f *Fetcher) postJSON(ctx context.Context, accessToken, method string, payload interface{}, out interface{}) (int, error) {

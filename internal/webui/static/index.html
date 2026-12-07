@@ -412,6 +412,10 @@
                     <input id="cfg_fork_checkpoints" type="checkbox">
                     <span>启用分叉检查点缓存：刷新 / 重写最后一句自动命中前缀 (<code>fork_checkpoints</code>)</span>
                   </label>
+                  <label class="form-field checkbox-row full">
+                    <input id="cfg_rp_cache_mode" type="checkbox">
+                    <span>启用写文 / RP 热缓存优化：原地热刷新、改尾句续写、动态世界书免重灌 (<code>rp_cache_mode</code>)</span>
+                  </label>
                   <label class="form-field">会话存储路径 (<code>session_store_path</code> *重启生效)
                     <input id="cfg_session_store_path" class="input mono" type="text">
                   </label>

@@ -148,3 +148,20 @@ func TestFetcherQuotaAggregationCacheRefreshAndSecretSafety(t *testing.T) {
 		t.Fatalf("expected refreshFn called once, got %d", refreshCalls)
 	}
 }
+
+func TestParseCLIUsageJSON(t *testing.T) {
+	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.8082,"reset_time":"2026-12-13T12:26:21Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.7738,"reset_time":"2026-12-07T18:33:53Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-08T16:40:32Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`)
+	snap, err := ParseCLIUsageJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseCLIUsageJSON failed: %v", err)
+	}
+	if !snap.Available || len(snap.Groups) != 2 {
+		t.Fatalf("expected 2 groups, got %+v", snap)
+	}
+	if snap.Groups[0].Buckets[0].BucketID != "gemini-weekly" || snap.Groups[0].Buckets[0].RemainingPercent != 80.8 {
+		t.Fatalf("unexpected gemini-weekly bucket: %+v", snap.Groups[0].Buckets[0])
+	}
+	if snap.Groups[1].Buckets[1].ResetTime != "" {
+		t.Fatalf("expected epoch reset_time to be normalized to empty, got %q", snap.Groups[1].Buckets[1].ResetTime)
+	}
+}

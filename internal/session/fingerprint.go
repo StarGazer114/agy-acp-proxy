@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"agy_acp/internal/bridge"
@@ -22,6 +23,9 @@ type RequestFingerprint struct {
 	ToolsEnabled           bool
 	ConvMessages           []openai.ChatMessage
 	Hashes                 []string
+	// ConvHashes chains message digests independently of SystemHash so RP/writing clients
+	// with dynamic Lorebook/World-Info system prompts can still match a warm session.
+	ConvHashes []string
 }
 
 // SplitAndFingerprint splits leading system/developer messages from conversation turns,
@@ -61,11 +65,15 @@ func SplitAndFingerprint(mode, cwd string, req *openai.ChatCompletionRequest) (*
 	sysHash := computeSystemHash(mode, cwd, userSystem, activeTools)
 
 	hashes := make([]string, len(conv))
+	convHashes := make([]string, len(conv))
 	prev := sysHash
+	prevConv := computeConvRootHash(mode, cwd, activeTools)
 	for i := range conv {
 		digest := canonicalMessageDigest(conv[i])
 		prev = ChainHash(prev, digest)
 		hashes[i] = prev
+		prevConv = ChainHash(prevConv, digest)
+		convHashes[i] = prevConv
 	}
 
 	return &RequestFingerprint{
@@ -77,6 +85,7 @@ func SplitAndFingerprint(mode, cwd string, req *openai.ChatCompletionRequest) (*
 		ToolsEnabled:           toolsEnabled,
 		ConvMessages:           conv,
 		Hashes:                 hashes,
+		ConvHashes:             convHashes,
 	}, nil
 }
 
@@ -127,12 +136,39 @@ func computeSystemHash(mode, cwd, userSystem string, tools []openai.Tool) string
 	}{
 		Mode:   mode,
 		Cwd:    cwd,
-		System: strings.TrimSpace(userSystem),
+		System: normalizeSystemForHash(userSystem),
 		Tools:  canonTools,
 	}
 	b, _ := json.Marshal(payload)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func computeConvRootHash(mode, cwd string, tools []openai.Tool) string {
+	return computeSystemHash(mode, cwd, "__conv_root__", tools)
+}
+
+var volatileTimeLineRe = regexp.MustCompile(`(?im)^\s*(?:current\s+(?:local\s+)?(?:date|time|datetime)|the\s+current\s+(?:local\s+)?time\s+is|today(?:'s)?\s+date|当前(?:本地)?(?:时间|日期)|现在时间)\s*[:：].*$`)
+
+// normalizeSystemForHash normalizes line endings and strips volatile clock/date lines
+// injected by RP/chat clients so ticking timestamps do not invalidate the entire session cache.
+func normalizeSystemForHash(s string) string {
+	norm := normalizeMultilineText(s)
+	norm = volatileTimeLineRe.ReplaceAllString(norm, "")
+	return strings.TrimSpace(norm)
+}
+
+func normalizeMultilineText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 type canonPart struct {
@@ -178,7 +214,7 @@ func canonicalMessageDigest(msg openai.ChatMessage) string {
 				if role == "assistant" {
 					txt = StripThinkBlocks(txt)
 				}
-				txt = strings.TrimSpace(txt)
+				txt = normalizeMultilineText(txt)
 				if txt != "" {
 					normParts = append(normParts, canonPart{
 						Type: "text",
@@ -210,19 +246,32 @@ func canonicalMessageDigest(msg openai.ChatMessage) string {
 	return string(b)
 }
 
-// StripThinkBlocks removes `<think>...</think>` blocks commonly prepended to assistant replies.
+// StripThinkBlocks removes leading `<think>...</think>`, `<thinking>...</thinking>`,
+// and `<thought>...</thought>` blocks commonly prepended to assistant replies.
 func StripThinkBlocks(s string) string {
 	cur := s
+	tagPairs := [][2]string{
+		{"<think>", "</think>"},
+		{"<thinking>", "</thinking>"},
+		{"<thought>", "</thought>"},
+	}
 	for {
 		trimmed := strings.TrimSpace(cur)
-		if !strings.HasPrefix(trimmed, "<think>") {
+		lower := strings.ToLower(trimmed)
+		matched := false
+		for _, pair := range tagPairs {
+			if strings.HasPrefix(lower, pair[0]) {
+				endIdx := strings.Index(lower, pair[1])
+				if endIdx >= 0 {
+					cur = trimmed[endIdx+len(pair[1]):]
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
 			break
 		}
-		endIdx := strings.Index(trimmed, "</think>")
-		if endIdx < 0 {
-			break
-		}
-		cur = trimmed[endIdx+len("</think>"):]
 	}
 	return strings.TrimSpace(cur)
 }

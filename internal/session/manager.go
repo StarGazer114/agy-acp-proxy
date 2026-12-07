@@ -22,8 +22,19 @@ const (
 	CacheStatusForked  = "FORKED"
 	CacheStatusMiss    = "MISS"
 
-	defaultCheckpointDepth    = 3
+	defaultCheckpointDepth    = 5
 	defaultMaxSiblingBranches = 6
+	defaultMaxInPlaceRegens   = 3
+)
+
+type matchKind int
+
+const (
+	matchNone matchKind = iota
+	matchExact
+	matchWarmRegen
+	matchTailEdit
+	matchSystemDrift
 )
 
 // TokenTotals tracks cumulative prompt, cached, completion, and reasoning token usage.
@@ -114,6 +125,7 @@ type SessionRecord struct {
 	SystemPrompt    string      `json:"system_prompt,omitempty"`
 	SystemHash      string      `json:"system_hash"`
 	MsgHashes       []string    `json:"msg_hashes"`
+	ConvHashes      []string    `json:"conv_hashes,omitempty"`
 	OpenInACP       bool        `json:"-"`
 	CreatedAt       time.Time   `json:"created_at"`
 	LastUsedAt      time.Time   `json:"last_used_at"`
@@ -123,8 +135,9 @@ type SessionRecord struct {
 	TotalLatencyMs  int64       `json:"total_latency_ms"`
 	LastLatencyMs   int64       `json:"last_latency_ms"`
 
-	turnMu   sync.Mutex
-	inFlight bool
+	turnMu        sync.Mutex
+	inFlight      bool
+	inPlaceRegens int
 }
 
 // HeadHash returns the latest cumulative hash committed to this session.
@@ -187,6 +200,7 @@ type Manager struct {
 	persistTTL          time.Duration
 	recentRequestsLimit int
 	forkCheckpoints     bool
+	rpCacheMode         bool
 	debug               bool
 
 	mu            sync.RWMutex
@@ -231,6 +245,14 @@ func NewManager(
 func (m *Manager) SetForkCheckpoints(enabled bool) {
 	m.mu.Lock()
 	m.forkCheckpoints = enabled
+	m.mu.Unlock()
+}
+
+// SetRPCacheMode enables or disables writing/RP warm-cache optimizations
+// (in-place warm regenerate, tail-edit continuation, and dynamic system prompt drift tolerance).
+func (m *Manager) SetRPCacheMode(enabled bool) {
+	m.mu.Lock()
+	m.rpCacheMode = enabled
 	m.mu.Unlock()
 }
 
@@ -291,11 +313,11 @@ func (m *Manager) AcquireAndRoute(
 	requestedModel string,
 	reasoningEffort string,
 ) (*RoutedTurn, error) {
-	candidate, matchedCount := m.claimCandidate(fp, explicitKey)
+	candidate, matchedCount, kind := m.claimCandidate(fp, explicitKey)
 
 	if candidate != nil {
 		candidate.turnMu.Lock()
-		turn, err := m.activateCandidate(ctx, candidate, matchedCount, fp, explicitKey, requestedModel, reasoningEffort)
+		turn, err := m.activateCandidate(ctx, candidate, matchedCount, kind, fp, explicitKey, requestedModel, reasoningEffort)
 		if err == nil {
 			return turn, nil
 		}
@@ -309,36 +331,114 @@ func (m *Manager) AcquireAndRoute(
 	return m.createFreshTurn(ctx, fp, explicitKey, requestedModel, reasoningEffort)
 }
 
-func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*SessionRecord, int) {
+func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*SessionRecord, int, matchKind) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// Priority 1: Exact non-checkpoint prefix match (standard forward continuation).
 	if explicitKey != "" {
 		if sid, ok := m.explicitIndex[explicitKey]; ok {
-			if s, exists := m.sessions[sid]; exists && !s.inFlight && matchesPrefix(s, fp) {
+			if s, exists := m.sessions[sid]; exists && !s.inFlight && !s.IsCheckpoint && matchesPrefix(s, fp) {
 				s.inFlight = true
-				return s, len(s.MsgHashes)
+				return s, len(s.MsgHashes), matchExact
 			}
 		}
 	}
 
-	var best *SessionRecord
-	bestLen := 0
+	var bestActive *SessionRecord
+	bestActiveLen := 0
+	var bestCkpt *SessionRecord
+	bestCkptLen := 0
 	for _, s := range m.sessions {
 		if s.inFlight || !matchesPrefix(s, fp) {
 			continue
 		}
 		l := len(s.MsgHashes)
-		if l > bestLen || (l == bestLen && best != nil && s.LastUsedAt.After(best.LastUsedAt)) {
-			best = s
-			bestLen = l
+		if !s.IsCheckpoint {
+			if l > bestActiveLen || (l == bestActiveLen && bestActive != nil && s.LastUsedAt.After(bestActive.LastUsedAt)) {
+				bestActive = s
+				bestActiveLen = l
+			}
+		} else {
+			if l > bestCkptLen || (l == bestCkptLen && bestCkpt != nil && s.LastUsedAt.After(bestCkpt.LastUsedAt)) {
+				bestCkpt = s
+				bestCkptLen = l
+			}
 		}
 	}
-	if best == nil {
-		return nil, 0
+	if bestActive != nil {
+		bestActive.inFlight = true
+		return bestActive, bestActiveLen, matchExact
 	}
-	best.inFlight = true
-	return best, bestLen
+
+	// Priority 2: Writing/RP warm-cache optimizations on hot open sessions (preserves 90%+ server KV cache).
+	if m.rpCacheMode {
+		// 2a. Dynamic system prompt drift (e.g. Lorebook / World Info / Author's Note changed while full history [0..N-1] matches).
+		var bestDrift *SessionRecord
+		bestDriftLen := 0
+		for _, s := range m.sessions {
+			if s.inFlight || s.IsCheckpoint || !matchesConvPrefix(s, fp) {
+				continue
+			}
+			l := len(s.ConvHashes)
+			if l > bestDriftLen || (l == bestDriftLen && bestDrift != nil && s.LastUsedAt.After(bestDrift.LastUsedAt)) {
+				bestDrift = s
+				bestDriftLen = l
+			}
+		}
+		if bestDrift != nil {
+			bestDrift.inFlight = true
+			return bestDrift, bestDriftLen, matchSystemDrift
+		}
+
+		// 2b. Warm in-place regenerate / last-user-edit (up to defaultMaxInPlaceRegens consecutive retries).
+		var bestRegen *SessionRecord
+		bestRegenLen := 0
+		for _, s := range m.sessions {
+			if s.inFlight || s.IsCheckpoint || !s.OpenInACP || s.inPlaceRegens >= defaultMaxInPlaceRegens {
+				continue
+			}
+			if matchesWarmRegen(s, fp) {
+				l := len(s.MsgHashes)
+				if l > bestRegenLen || (l == bestRegenLen && bestRegen != nil && s.LastUsedAt.After(bestRegen.LastUsedAt)) {
+					bestRegen = s
+					bestRegenLen = l
+				}
+			}
+		}
+		if bestRegen != nil {
+			bestRegen.inFlight = true
+			return bestRegen, len(fp.ConvMessages) - 1, matchWarmRegen
+		}
+
+		// 2c. Tail-edit continuation: user edited AI's last reply (e.g. removed OOC options or fixed wording) and continued.
+		var bestTail *SessionRecord
+		bestTailLen := 0
+		for _, s := range m.sessions {
+			if s.inFlight || s.IsCheckpoint || !s.OpenInACP {
+				continue
+			}
+			if matchesTailEdit(s, fp) {
+				l := len(s.MsgHashes)
+				if l > bestTailLen || (l == bestTailLen && bestTail != nil && s.LastUsedAt.After(bestTail.LastUsedAt)) {
+					bestTail = s
+					bestTailLen = l
+				}
+			}
+		}
+		if bestTail != nil {
+			bestTail.inFlight = true
+			return bestTail, bestTailLen - 1, matchTailEdit
+		}
+	}
+
+	// Priority 3: Exact checkpoint prefix match (clean `session/fork` rollback).
+	if bestCkpt != nil {
+		bestCkpt.inFlight = true
+		return bestCkpt, bestCkptLen, matchExact
+	}
+
+	return nil, 0, matchNone
 }
 
 func matchesPrefix(s *SessionRecord, fp *RequestFingerprint) bool {
@@ -352,10 +452,51 @@ func matchesPrefix(s *SessionRecord, fp *RequestFingerprint) bool {
 	return fp.Hashes[n-1] == s.HeadHash()
 }
 
+func matchesConvPrefix(s *SessionRecord, fp *RequestFingerprint) bool {
+	n := len(s.ConvHashes)
+	if n < 2 || n >= len(fp.ConvHashes) {
+		return false
+	}
+	return fp.ConvHashes[n-1] == s.ConvHashes[n-1]
+}
+
+// matchesWarmRegen checks if incoming request has length N-1 (regenerating last assistant reply
+// or editing the last user message) while matching all prior turns [0..N-3].
+func matchesWarmRegen(s *SessionRecord, fp *RequestFingerprint) bool {
+	n := len(s.MsgHashes)
+	if n < 4 || len(fp.ConvMessages) != n-1 {
+		return false
+	}
+	if s.SystemHash == fp.SystemHash {
+		return fp.Hashes[n-3] == s.MsgHashes[n-3]
+	}
+	if len(s.ConvHashes) == n && len(fp.ConvHashes) == n-1 {
+		return fp.ConvHashes[n-3] == s.ConvHashes[n-3]
+	}
+	return false
+}
+
+// matchesTailEdit checks if incoming request continues past length N (len > N) while matching
+// [0..N-2] (meaning only the immediately preceding assistant reply at index N-1 was edited).
+func matchesTailEdit(s *SessionRecord, fp *RequestFingerprint) bool {
+	n := len(s.MsgHashes)
+	if n < 4 || len(fp.ConvMessages) <= n {
+		return false
+	}
+	if s.SystemHash == fp.SystemHash {
+		return fp.Hashes[n-2] == s.MsgHashes[n-2]
+	}
+	if len(s.ConvHashes) == n && len(fp.ConvHashes) > n {
+		return fp.ConvHashes[n-2] == s.ConvHashes[n-2]
+	}
+	return false
+}
+
 func (m *Manager) activateCandidate(
 	ctx context.Context,
 	s *SessionRecord,
 	matchedCount int,
+	kind matchKind,
 	fp *RequestFingerprint,
 	explicitKey string,
 	requestedModel string,
@@ -367,7 +508,7 @@ func (m *Manager) activateCandidate(
 	}
 
 	if m.isForkCheckpointsEnabled() && m.acpClient.SupportsFork() {
-		if s.IsCheckpoint {
+		if s.IsCheckpoint && kind == matchExact {
 			// Matched an immutable checkpoint (user regenerated or edited a prior turn):
 			// fork a fresh active branch while keeping the checkpoint intact for further retries.
 			turn, err := m.activateViaFork(ctx, s, matchedCount, fp, explicitKey, effectiveModel, reasoningEffort)
@@ -377,8 +518,8 @@ func (m *Manager) activateCandidate(
 			if m.debug {
 				log.Printf("[session] fork from checkpoint %s failed (%v); falling back to in-place reuse", s.SessionID, err)
 			}
-		} else {
-			// Normal continuation on the active conversation session:
+		} else if !s.IsCheckpoint && kind != matchWarmRegen {
+			// Normal continuation (or tail-edit / system-drift) on the active conversation session:
 			// fork a silent closed backup checkpoint first, then advance IN-PLACE on `s.SessionID`
 			// so upstream server-side Prompt KV Cache (keyed by sessionId) stays 100% warm!
 			m.createSilentBackupCheckpoint(ctx, s)
@@ -409,11 +550,15 @@ func (m *Manager) activateCandidate(
 		return nil, err
 	}
 
-	delta := make([]openai.ChatMessage, len(fp.ConvMessages)-matchedCount)
-	copy(delta, fp.ConvMessages[matchedCount:])
+	delta := buildRPDeltaMessages(kind, matchedCount, len(s.MsgHashes), s.SystemHash != fp.SystemHash, fp)
 
 	m.mu.Lock()
 	s.ModelID = effectiveModel
+	if kind == matchWarmRegen {
+		s.inPlaceRegens++
+	} else {
+		s.inPlaceRegens = 0
+	}
 	if explicitKey != "" {
 		s.ExplicitKey = explicitKey
 		m.explicitIndex[explicitKey] = s.SessionID
@@ -437,6 +582,63 @@ func (m *Manager) activateCandidate(
 		DeltaMessages: delta,
 		IsFullReplay:  false,
 	}, nil
+}
+
+func makeSyntheticUserMessage(text string) openai.ChatMessage {
+	raw, _ := json.Marshal(text)
+	return openai.ChatMessage{
+		Role:    "user",
+		Content: raw,
+	}
+}
+
+func buildRPDeltaMessages(kind matchKind, matchedCount, prevLen int, systemChanged bool, fp *RequestFingerprint) []openai.ChatMessage {
+	prependSystemUpdate := func(msgs []openai.ChatMessage) []openai.ChatMessage {
+		if !systemChanged {
+			return msgs
+		}
+		sys := strings.TrimSpace(fp.UserSystemPrompt)
+		if sys == "" {
+			return msgs
+		}
+		note := "[Updated System/World Instructions] Apply these updated instructions/lorebook context going forward without acknowledging this note:\n\n" + sys
+		out := make([]openai.ChatMessage, 0, len(msgs)+1)
+		out = append(out, makeSyntheticUserMessage(note))
+		out = append(out, msgs...)
+		return out
+	}
+
+	switch kind {
+	case matchWarmRegen:
+		lastMsg := fp.ConvMessages[len(fp.ConvMessages)-1]
+		userText := strings.TrimSpace(lastMsg.ExtractPlainText())
+		note := "[Revision Request] Disregard your immediately preceding response and generate a fresh alternative reply to the user's message below. Stay fully consistent with all prior story context and instructions without mentioning this revision note.\n\n" + userText
+		return prependSystemUpdate([]openai.ChatMessage{makeSyntheticUserMessage(note)})
+
+	case matchTailEdit:
+		revisedAssistant := strings.TrimSpace(fp.ConvMessages[prevLen-1].ExtractPlainText())
+		out := make([]openai.ChatMessage, 0, 1+(len(fp.ConvMessages)-prevLen))
+		if revisedAssistant != "" {
+			note := "[Continuity Note] The user edited your immediately preceding response to the canonical version below. Treat this revised version as what actually happened and continue seamlessly without mentioning this note:\n\n" + revisedAssistant
+			out = append(out, makeSyntheticUserMessage(note))
+		}
+		out = append(out, fp.ConvMessages[prevLen:]...)
+		return prependSystemUpdate(out)
+
+	case matchSystemDrift:
+		out := make([]openai.ChatMessage, 0, 1+(len(fp.ConvMessages)-matchedCount))
+		if sys := strings.TrimSpace(fp.UserSystemPrompt); sys != "" {
+			note := "[Updated System/World Instructions] Apply these updated instructions/lorebook context going forward without acknowledging this note:\n\n" + sys
+			out = append(out, makeSyntheticUserMessage(note))
+		}
+		out = append(out, fp.ConvMessages[matchedCount:]...)
+		return out
+
+	default:
+		delta := make([]openai.ChatMessage, len(fp.ConvMessages)-matchedCount)
+		copy(delta, fp.ConvMessages[matchedCount:])
+		return delta
+	}
 }
 
 func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *SessionRecord) {
@@ -469,6 +671,7 @@ func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *Sess
 		SystemPrompt:    active.SystemPrompt,
 		SystemHash:      active.SystemHash,
 		MsgHashes:       append([]string(nil), active.MsgHashes...),
+		ConvHashes:      append([]string(nil), active.ConvHashes...),
 		OpenInACP:       false,
 		CreatedAt:       now,
 		LastUsedAt:      now,
@@ -539,6 +742,7 @@ func (m *Manager) activateViaFork(
 		SystemPrompt:    parent.SystemPrompt,
 		SystemHash:      parent.SystemHash,
 		MsgHashes:       append([]string(nil), parent.MsgHashes...),
+		ConvHashes:      append([]string(nil), parent.ConvHashes...),
 		OpenInACP:       true,
 		CreatedAt:       now,
 		LastUsedAt:      now,
@@ -707,7 +911,18 @@ func (m *Manager) CommitTurnWithUsage(
 	assistantDigest := AssistantMessageDigest(assistantText, toolCalls)
 	newHashes = append(newHashes, ChainHash(head, assistantDigest))
 
+	var newConvHashes []string
+	if len(turn.Fingerprint.ConvHashes) > 0 {
+		newConvHashes = make([]string, 0, len(turn.Fingerprint.ConvHashes)+1)
+		newConvHashes = append(newConvHashes, turn.Fingerprint.ConvHashes...)
+		convHead := newConvHashes[len(newConvHashes)-1]
+		newConvHashes = append(newConvHashes, ChainHash(convHead, assistantDigest))
+	}
+
+	s.SystemHash = turn.Fingerprint.SystemHash
+	s.SystemPrompt = turn.Fingerprint.UserSystemPrompt
 	s.MsgHashes = newHashes
+	s.ConvHashes = newConvHashes
 	s.LastUsedAt = now
 	s.TurnCount++
 	s.TotalLatencyMs += latencyMs
@@ -1453,6 +1668,7 @@ func (m *Manager) snapshotLocked() persistedStore {
 			SystemPrompt:    s.SystemPrompt,
 			SystemHash:      s.SystemHash,
 			MsgHashes:       append([]string(nil), s.MsgHashes...),
+			ConvHashes:      append([]string(nil), s.ConvHashes...),
 			CreatedAt:       s.CreatedAt,
 			LastUsedAt:      s.LastUsedAt,
 			HitCount:        s.HitCount,
