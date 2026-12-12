@@ -19,9 +19,10 @@ const (
 	ThinkingThinkTags        = "think_tags"
 	ThinkingNone             = "none"
 
-	DefaultGatewayWorkspace = "/tmp/agy-acp-gateway-workspace"
 	DefaultConfigFileName   = "config.json"
 )
+
+var DefaultGatewayWorkspace = filepath.Join(os.TempDir(), "agy-acp-gateway-workspace")
 
 // Config holds all runtime configuration options for agy-acp-proxy.
 type Config struct {
@@ -33,6 +34,7 @@ type Config struct {
 	WebUIRequireAPIKey          bool              `json:"webui_require_api_key"`
 	AgyBin                      string            `json:"agy_bin"`
 	AgyExtraArgs                []string          `json:"agy_extra_args"`
+	MinimalSystemPrompt         bool              `json:"minimal_system_prompt"`
 	DefaultMode                 string            `json:"default_mode"`
 	ThinkingFormat              string            `json:"thinking_format"`
 	DefaultModel                string            `json:"default_model"`
@@ -72,6 +74,7 @@ func DefaultConfig() Config {
 		WebUIRequireAPIKey:          true,
 		AgyBin:                      "",
 		AgyExtraArgs:                []string{},
+		MinimalSystemPrompt:         false,
 		DefaultMode:                 ModeGateway,
 		ThinkingFormat:              ThinkingReasoningContent,
 		DefaultModel:                "",
@@ -287,6 +290,11 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("AGY_BIN")); v != "" {
 		cfg.AgyBin = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGY_MINIMAL_SYSTEM_PROMPT")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.MinimalSystemPrompt = b
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("AGY_MODE")); v != "" {
 		cfg.DefaultMode = strings.ToLower(v)
 	}
@@ -362,6 +370,7 @@ func parseFlags(args []string, cfg *Config) error {
 	fs.StringVar(&cfg.WebUIBasePath, "webui-path", cfg.WebUIBasePath, "WebUI URL base path")
 	fs.BoolVar(&cfg.WebUIRequireAPIKey, "webui-require-key", cfg.WebUIRequireAPIKey, "Require API key to access WebUI when api_key is configured")
 	fs.StringVar(&cfg.AgyBin, "agy-bin", cfg.AgyBin, "Path to local agy binary")
+	fs.BoolVar(&cfg.MinimalSystemPrompt, "minimal-system-prompt", cfg.MinimalSystemPrompt, "Use isolated zero-tool custom ACP agent to cut built-in system prompt tokens by ~70% without affecting normal agy usage")
 	fs.StringVar(&cfg.DefaultMode, "mode", cfg.DefaultMode, "Default mode: gateway or agent")
 	fs.StringVar(&cfg.ThinkingFormat, "thinking-format", cfg.ThinkingFormat, "Thinking format: reasoning_content, think_tags, or none")
 	fs.StringVar(&cfg.DefaultModel, "default-model", cfg.DefaultModel, "Default model ID when client omits or aliases")

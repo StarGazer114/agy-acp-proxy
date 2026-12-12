@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+// ReasoningConfig supports object-style reasoning settings such as `{"effort": "high"}`.
+type ReasoningConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
 // ChatCompletionRequest represents an OpenAI `/v1/chat/completions` request payload.
 type ChatCompletionRequest struct {
 	Model           string            `json:"model"`
@@ -14,6 +19,7 @@ type ChatCompletionRequest struct {
 	Tools           []Tool            `json:"tools,omitempty"`
 	ToolChoice      json.RawMessage   `json:"tool_choice,omitempty"`
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
+	Reasoning       *ReasoningConfig  `json:"reasoning,omitempty"`
 	PromptCacheKey  string            `json:"prompt_cache_key,omitempty"`
 	User            string            `json:"user,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`

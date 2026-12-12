@@ -160,6 +160,17 @@
                 </div>
               </div>
 
+              <div id="liveSessionsSection" class="card live-card hidden" aria-live="polite">
+                <div class="card-head">
+                  <div class="live-head-title">
+                    <span id="livePulseDot" class="live-pulse-dot" aria-hidden="true"></span>
+                    <h2>实时会话</h2>
+                    <span id="liveSessionsCount" class="badge badge-ok">0</span>
+                  </div>
+                </div>
+                <div id="liveSessionsList" class="live-list"></div>
+              </div>
+
               <div class="card">
                 <div class="card-head">
                   <div>
@@ -296,8 +307,7 @@
                 <input id="modelSearch" class="input input-sm" type="search" placeholder="搜索模型 ID 或名称...">
                 <select id="modelTypeFilter" class="input input-sm">
                   <option value="all">全部类型</option>
-                  <option value="available">标准模型</option>
-                  <option value="base">基础模型组</option>
+                  <option value="base">原名模型</option>
                   <option value="alias">配置别名</option>
                 </select>
               </div>
@@ -381,6 +391,10 @@
                   </label>
                   <label class="form-field full">agy 额外启动参数 (<code>agy_extra_args</code> 每行一个 *重启生效)
                     <textarea id="cfg_agy_extra_args" class="input textarea-sm" rows="2"></textarea>
+                  </label>
+                  <label class="form-field checkbox-row full">
+                    <input id="cfg_minimal_system_prompt" type="checkbox">
+                    <span>极简 ACP 系统提示词：使用网关隔离无工具 Agent，砍掉约 70% 内置提示词且不注入网关规则，不影响正常使用 agy (<code>minimal_system_prompt</code> *重启生效)</span>
                   </label>
                   <label class="form-field checkbox-row full">
                     <input id="cfg_stream_include_usage" type="checkbox">

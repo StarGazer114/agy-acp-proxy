@@ -29,9 +29,15 @@ func IsToolChoiceNone(raw json.RawMessage) bool {
 // BuildSystemInstructions constructs the session system prompt for `agy` combining mode rules,
 // user-supplied system/developer prompts, and OpenAI function-calling schema instructions.
 func BuildSystemInstructions(mode, userSystemPrompt string, tools []openai.Tool, toolChoice json.RawMessage) string {
+	return BuildSystemInstructionsWithOptions(mode, userSystemPrompt, tools, toolChoice, false)
+}
+
+// BuildSystemInstructionsWithOptions builds session system instructions with optional omission
+// of `[API Gateway Mode Rules]` (used when `minimal_system_prompt` already disables all built-in tools).
+func BuildSystemInstructionsWithOptions(mode, userSystemPrompt string, tools []openai.Tool, toolChoice json.RawMessage, skipGatewayRules bool) string {
 	var sections []string
 
-	if mode == config.ModeGateway {
+	if mode == config.ModeGateway && !skipGatewayRules {
 		sections = append(sections, strings.TrimSpace(`
 [API Gateway Mode Rules]
 You are operating strictly as a stateless OpenAI-compatible LLM API endpoint, NOT as a local coding agent.

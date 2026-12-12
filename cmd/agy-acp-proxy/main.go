@@ -29,7 +29,26 @@ func main() {
 	}
 	log.Printf("using local agy binary: %s", agyBin)
 
-	acpClient := acp.NewAgyClient(agyBin, cfg.AgyExtraArgs, cfg.Debug)
+	extraArgs := cfg.AgyExtraArgs
+	var acpWorkDir string
+	if cfg.MinimalSystemPrompt {
+		gwDir, err := cfg.ResolveWorkspace(config.ModeGateway, "")
+		if err != nil {
+			log.Fatalf("failed to prepare gateway workspace for minimal system prompt: %v", err)
+		}
+		agentName, agentFile, err := acp.EnsureMinimalGatewayAgent(gwDir)
+		if err != nil {
+			log.Fatalf("failed to create minimal gateway agent definition: %v", err)
+		}
+		extraArgs = acp.AppendMinimalACPArgs(extraArgs, agentName)
+		acpWorkDir = gwDir
+		log.Printf("minimal system prompt enabled: agent=%s (%s)", agentName, agentFile)
+	}
+
+	acpClient := acp.NewAgyClient(agyBin, extraArgs, cfg.Debug)
+	if acpWorkDir != "" {
+		acpClient.SetWorkDir(acpWorkDir)
+	}
 	initCtx, initCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	if err := acpClient.EnsureConnected(initCtx); err != nil {
 		log.Printf("warning: initial agy acp connection check failed (will retry on first request): %v", err)

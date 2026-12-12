@@ -214,3 +214,41 @@ func TestRPSystemNormalizationAndConvHashes(t *testing.T) {
 		t.Fatalf("expected ConvHashes[1] to stay identical despite Lorebook update: %s vs %s", fp3.ConvHashes[1], fp1.ConvHashes[1])
 	}
 }
+
+func TestMinimalSystemPromptFingerprintAndNoGatewayRules(t *testing.T) {
+	reqWithSys := &openai.ChatCompletionRequest{
+		Model: "gemini-4-neon",
+		Messages: []openai.ChatMessage{
+			{Role: "system", Content: json.RawMessage(`"You are a concise poet."`)},
+			{Role: "user", Content: json.RawMessage(`"Write a haiku."`)},
+		},
+	}
+	fpNormal, err := SplitAndFingerprintWithOptions("gateway", "/tmp/gw", reqWithSys, false)
+	if err != nil {
+		t.Fatalf("fpNormal error: %v", err)
+	}
+	fpMinimal, err := SplitAndFingerprintWithOptions("gateway", "/tmp/gw", reqWithSys, true)
+	if err != nil {
+		t.Fatalf("fpMinimal error: %v", err)
+	}
+	if fpNormal.SystemHash == fpMinimal.SystemHash {
+		t.Fatalf("expected different SystemHash between normal and minimal_system_prompt modes")
+	}
+	if fpMinimal.FullSystemInstructions != "You are a concise poet." {
+		t.Fatalf("minimal mode must pass raw user system prompt without gateway wrapper, got %q", fpMinimal.FullSystemInstructions)
+	}
+
+	reqNoSys := &openai.ChatCompletionRequest{
+		Model: "gemini-4-neon",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(`"Hi"`)},
+		},
+	}
+	fpEmptyMinimal, err := SplitAndFingerprintWithOptions("gateway", "/tmp/gw", reqNoSys, true)
+	if err != nil {
+		t.Fatalf("fpEmptyMinimal error: %v", err)
+	}
+	if fpEmptyMinimal.FullSystemInstructions != "" {
+		t.Fatalf("minimal mode with no user system prompt must send empty system instructions, got %q", fpEmptyMinimal.FullSystemInstructions)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -17,20 +18,27 @@ import (
 	"time"
 )
 
-const defaultWorkspaceForProbe = "/tmp"
+func defaultWorkspaceForProbe() string {
+	if d := strings.TrimSpace(os.TempDir()); d != "" {
+		return d
+	}
+	return "/tmp"
+}
 
 // Client manages a multiplexed JSON-RPC 2.0 stdio connection to a local `agy acp` process.
 type Client struct {
-	binPath   string
-	baseArgs  []string
-	debug     bool
-	connMu    sync.Mutex
-	writeMu   sync.Mutex
-	stateMu   sync.RWMutex
-	nextID    int64
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	doneCh    chan struct{}
+	binPath    string
+	baseArgs   []string
+	workDir    string
+	isAgyCLI   bool
+	debug      bool
+	connMu     sync.Mutex
+	writeMu    sync.Mutex
+	stateMu    sync.RWMutex
+	nextID     int64
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	doneCh     chan struct{}
 	connected    bool
 	agentInfo    AgentInfo
 	catalog      ModelCatalog
@@ -44,6 +52,8 @@ type Client struct {
 
 	policyMu       sync.RWMutex
 	sessionModes   map[string]string
+	deleteHookMu   sync.RWMutex
+	deleteHook     func(ctx context.Context, sessionIDs []string) error
 	stderrRingMu   sync.Mutex
 	stderrRing     []string
 	closing        bool
@@ -54,7 +64,9 @@ func NewAgyClient(binPath string, extraArgs []string, debug bool) *Client {
 	args := make([]string, 0, 1+len(extraArgs))
 	args = append(args, "acp")
 	args = append(args, extraArgs...)
-	return NewCustomClient(binPath, args, debug)
+	c := NewCustomClient(binPath, args, debug)
+	c.isAgyCLI = true
+	return c
 }
 
 // NewCustomClient constructs an ACP client with explicit command arguments (useful for tests).
@@ -69,6 +81,23 @@ func NewCustomClient(binPath string, args []string, debug bool) *Client {
 		updates:      map[string]func(SessionUpdatePayload){},
 		sessionModes: map[string]string{},
 	}
+}
+
+// SetWorkDir sets the working directory for the `agy acp` subprocess and model probe sessions.
+func (c *Client) SetWorkDir(dir string) {
+	c.connMu.Lock()
+	c.workDir = strings.TrimSpace(dir)
+	c.connMu.Unlock()
+}
+
+func (c *Client) probeWorkspace() string {
+	c.connMu.Lock()
+	dir := c.workDir
+	c.connMu.Unlock()
+	if dir != "" {
+		return dir
+	}
+	return defaultWorkspaceForProbe()
 }
 
 // EnsureConnected starts `agy acp` and completes the `initialize` handshake if not already connected.
@@ -100,6 +129,9 @@ func (c *Client) isAliveLocked() bool {
 
 func (c *Client) startLocked(ctx context.Context) error {
 	cmd := exec.Command(c.binPath, c.baseArgs...)
+	if c.workDir != "" {
+		cmd.Dir = c.workDir
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open acp stdin: %w", err)
@@ -197,9 +229,12 @@ func (c *Client) Status() (bool, AgentInfo, ModelCatalog) {
 
 func (c *Client) cloneCatalogLocked() ModelCatalog {
 	out := ModelCatalog{
-		DefaultModelID: c.catalog.DefaultModelID,
-		BaseModels:     map[string]bool{},
-		ThoughtLevels:  map[string]bool{},
+		DefaultModelID:     c.catalog.DefaultModelID,
+		DefaultBaseModelID: c.catalog.DefaultBaseModelID,
+		BaseModels:         map[string]bool{},
+		ThoughtLevels:      map[string]bool{},
+		BaseSpecs:          map[string]BaseModelSpec{},
+		VariantToBase:      map[string]VariantRef{},
 	}
 	if c.catalog.Tier != nil {
 		tierCopy := *c.catalog.Tier
@@ -223,7 +258,38 @@ func (c *Client) cloneCatalogLocked() ModelCatalog {
 	for k, v := range c.catalog.ThoughtLevels {
 		out.ThoughtLevels[k] = v
 	}
+	if len(c.catalog.ExposedModels) > 0 {
+		out.ExposedModels = make([]BaseModelSpec, len(c.catalog.ExposedModels))
+		for i, sp := range c.catalog.ExposedModels {
+			out.ExposedModels[i] = cloneBaseModelSpec(sp)
+		}
+	}
+	for k, sp := range c.catalog.BaseSpecs {
+		out.BaseSpecs[k] = cloneBaseModelSpec(sp)
+	}
+	for k, ref := range c.catalog.VariantToBase {
+		out.VariantToBase[k] = ref
+	}
 	return out
+}
+
+func cloneBaseModelSpec(sp BaseModelSpec) BaseModelSpec {
+	cp := BaseModelSpec{
+		ID:            sp.ID,
+		Name:          sp.Name,
+		DirectModelID: sp.DirectModelID,
+	}
+	if len(sp.Variants) > 0 {
+		cp.Variants = make(map[string]string, len(sp.Variants))
+		for k, v := range sp.Variants {
+			cp.Variants[k] = v
+		}
+	}
+	if len(sp.SupportedLevels) > 0 {
+		cp.SupportedLevels = make([]string, len(sp.SupportedLevels))
+		copy(cp.SupportedLevels, sp.SupportedLevels)
+	}
+	return cp
 }
 
 // ListModels returns available models from cache, probing a transient ACP session if empty.
@@ -239,14 +305,22 @@ func (c *Client) ListModels(ctx context.Context) (ModelCatalog, error) {
 		return cat, nil
 	}
 
-	res, err := c.NewSession(ctx, defaultWorkspaceForProbe, "", "gateway")
+	res, err := c.NewSession(ctx, c.probeWorkspace(), "", "gateway")
 	if err != nil {
 		return ModelCatalog{}, err
 	}
-	// Close transient probe session cleanly on a detached short timeout.
+	// Close transient probe session cleanly on a detached short timeout and delete it from CLI storage.
+	probeSID := res.SessionID
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = c.CloseSession(closeCtx, res.SessionID)
+	_ = c.CloseSession(closeCtx, probeSID)
+	cancel()
+	if probeSID != "" {
+		go func(sid string) {
+			delCtx, delCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer delCancel()
+			_ = c.DeletePersistedSessions(delCtx, []string{sid})
+		}(probeSID)
+	}
 
 	c.stateMu.RLock()
 	cat = c.cloneCatalogLocked()
@@ -277,6 +351,19 @@ func (c *Client) getSessionPolicy(sessionID string) string {
 	return mode
 }
 
+func buildSystemPromptMeta(systemPrompt string) *SessionMeta {
+	if strings.TrimSpace(systemPrompt) == "" {
+		return nil
+	}
+	return &SessionMeta{
+		Antigravity: &AntigravityConfigMeta{
+			SystemPrompt: &SystemPromptMeta{
+				Append: systemPrompt,
+			},
+		},
+	}
+}
+
 // NewSession calls `session/new` and records its mode policy and model catalog.
 func (c *Client) NewSession(ctx context.Context, cwd, systemPrompt, mode string) (*SessionNewResult, error) {
 	if err := c.EnsureConnected(ctx); err != nil {
@@ -285,15 +372,7 @@ func (c *Client) NewSession(ctx context.Context, cwd, systemPrompt, mode string)
 	params := SessionNewParams{
 		Cwd:        cwd,
 		MCPServers: []interface{}{},
-	}
-	if strings.TrimSpace(systemPrompt) != "" {
-		params.Meta = &SessionMeta{
-			Antigravity: &AntigravityConfigMeta{
-				SystemPrompt: &SystemPromptMeta{
-					Append: systemPrompt,
-				},
-			},
-		}
+		Meta:       buildSystemPromptMeta(systemPrompt),
 	}
 	var res SessionNewResult
 	if err := c.call(ctx, "session/new", params, &res); err != nil {
@@ -306,8 +385,10 @@ func (c *Client) NewSession(ctx context.Context, cwd, systemPrompt, mode string)
 	return &res, nil
 }
 
-// ResumeSession calls `session/resume` to reactivate an existing persisted session.
-func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd, mode string) (*SessionNewResult, error) {
+// ResumeSession calls `session/resume` to reactivate an existing persisted session,
+// re-applying `_meta.antigravity.systemPrompt.append` so upstream keeps the exact
+// system prompt and Prompt KV Cache prefix intact across restarts/idle closes.
+func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd, systemPrompt, mode string) (*SessionNewResult, error) {
 	if err := c.EnsureConnected(ctx); err != nil {
 		return nil, err
 	}
@@ -315,6 +396,7 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd, mode string)
 		SessionID:  sessionID,
 		Cwd:        cwd,
 		MCPServers: []interface{}{},
+		Meta:       buildSystemPromptMeta(systemPrompt),
 	}
 	var res SessionNewResult
 	if err := c.call(ctx, "session/resume", params, &res); err != nil {
@@ -357,8 +439,9 @@ func detectForkCapability(caps map[string]interface{}) bool {
 	return false
 }
 
-// ForkSession calls `session/fork` to branch an existing session (open or closed) into a new session ID.
-func (c *Client) ForkSession(ctx context.Context, sessionID, cwd, mode string) (*SessionNewResult, error) {
+// ForkSession calls `session/fork` to branch an existing session (open or closed) into a new session ID,
+// re-applying `_meta.antigravity.systemPrompt.append` so forked branches preserve the system prompt.
+func (c *Client) ForkSession(ctx context.Context, sessionID, cwd, systemPrompt, mode string) (*SessionNewResult, error) {
 	if err := c.EnsureConnected(ctx); err != nil {
 		return nil, err
 	}
@@ -366,6 +449,7 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd, mode string) (
 		SessionID:  sessionID,
 		Cwd:        cwd,
 		MCPServers: []interface{}{},
+		Meta:       buildSystemPromptMeta(systemPrompt),
 	}
 	var res SessionNewResult
 	if err := c.call(ctx, "session/fork", params, &res); err != nil {
@@ -389,6 +473,87 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	}
 	var ignored interface{}
 	return c.call(ctx, "session/close", SessionIDParams{SessionID: sessionID}, &ignored)
+}
+
+// SetDeletePersistedHook overrides persisted CLI conversation deletion (primarily for tests).
+func (c *Client) SetDeletePersistedHook(fn func(ctx context.Context, sessionIDs []string) error) {
+	c.deleteHookMu.Lock()
+	c.deleteHook = fn
+	c.deleteHookMu.Unlock()
+}
+
+// DeletePersistedSessions permanently deletes the specified gateway-owned conversation IDs
+// from local `agy` CLI storage via `agy conversations clean --yes <id...>`.
+// Only explicitly supplied IDs are passed so user-created CLI conversations are never touched.
+func (c *Client) DeletePersistedSessions(ctx context.Context, sessionIDs []string) error {
+	unique := make([]string, 0, len(sessionIDs))
+	seen := make(map[string]bool, len(sessionIDs))
+	for _, raw := range sessionIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+
+	c.deleteHookMu.RLock()
+	hook := c.deleteHook
+	c.deleteHookMu.RUnlock()
+	if hook != nil {
+		return hook(ctx, unique)
+	}
+	if !c.isAgyCLI || strings.TrimSpace(c.binPath) == "" {
+		return nil
+	}
+
+	// Fast path: delete all IDs in a single CLI invocation.
+	if err := c.runCleanCommand(ctx, unique); err == nil {
+		return nil
+	} else if len(unique) == 1 {
+		if isConversationNotFoundErr(err) {
+			return nil
+		}
+		return err
+	}
+
+	// Fallback: `agy conversations clean` aborts the whole batch if any single ID is already gone;
+	// retry individually so every remaining existing conversation is still cleaned up.
+	var firstErr error
+	for _, id := range unique {
+		if err := c.runCleanCommand(ctx, []string{id}); err != nil && !isConversationNotFoundErr(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (c *Client) runCleanCommand(ctx context.Context, ids []string) error {
+	args := make([]string, 0, 3+len(ids))
+	args = append(args, "conversations", "clean", "--yes")
+	args = append(args, ids...)
+	cmd := exec.CommandContext(ctx, c.binPath, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("agy conversations clean failed: %w (%s)", err, msg)
+		}
+		return fmt.Errorf("agy conversations clean failed: %w", err)
+	}
+	return nil
+}
+
+func isConversationNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
 // SetModel calls `session/set_model`.
@@ -426,11 +591,17 @@ func (c *Client) ApplyModelAndConfig(ctx context.Context, sessionID, requestedMo
 	}
 
 	c.stateMu.RLock()
+	spec, hasSpec := c.catalog.BaseSpecs[requestedModel]
+	_, isVariant := c.catalog.VariantToBase[requestedModel]
 	isBaseModel := c.catalog.BaseModels[requestedModel]
 	c.stateMu.RUnlock()
 
+	// If requestedModel is a concrete upstream model (either a thinking-level variant or a direct
+	// non-variant model), select it directly via `session/set_model`.
+	useBaseConfigOption := isBaseModel && !isVariant && (!hasSpec || spec.DirectModelID == "")
+
 	if requestedModel != "" {
-		if isBaseModel {
+		if useBaseConfigOption {
 			if _, err := c.SetConfigOption(ctx, sessionID, "model", requestedModel); err != nil {
 				return fmt.Errorf("set base model %q: %w", requestedModel, err)
 			}
@@ -442,8 +613,8 @@ func (c *Client) ApplyModelAndConfig(ctx context.Context, sessionID, requestedMo
 	}
 
 	if effort := strings.ToLower(strings.TrimSpace(reasoningEffort)); effort != "" {
-		if _, err := c.SetConfigOption(ctx, sessionID, "thought_level", effort); err != nil && c.debug {
-			log.Printf("[acp] warning: set thought_level=%s on %s: %v", effort, sessionID, err)
+		if _, err := c.SetConfigOption(ctx, sessionID, "thought_level", effort); err != nil {
+			return fmt.Errorf("set thought_level %q: %w", effort, err)
 		}
 	}
 	return nil

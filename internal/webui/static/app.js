@@ -18,6 +18,13 @@
   let timeFilter = { mode: "24h", startDate: "", endDate: "" };
   const expandedSessionGroups = new Set();
 
+  let liveEventSource = null;
+  let liveReconnectTimer = null;
+  let liveReconnectDelayMs = 1000;
+  let liveSessionsState = [];
+  let liveTickTimer = null;
+  let liveStreamConnected = false;
+
   const $ = (id) => document.getElementById(id);
 
   // ---------- Helpers ----------
@@ -80,6 +87,12 @@
     if (h > 0) return `${h}h ${m}m`;
     if (m > 0) return `${m}m ${rem}s`;
     return `${rem}s`;
+  }
+
+  function fmtLatencyMs(ms) {
+    const v = Math.max(0, Number(ms || 0));
+    if (v >= 1000) return (v / 1000).toFixed(2) + " s";
+    return Math.round(v) + " ms";
   }
 
   function fmtResetCountdown(iso) {
@@ -525,10 +538,12 @@
     if ($("sidebarStatusText")) $("sidebarStatusText").textContent = online ? "ACP 在线" : "ACP 待机";
 
     const agentTxt = health.agent && health.agent.name ? `${health.agent.name} ${health.agent.version || ""}` : "等待连接";
-    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}`;
+    const minimalTxt = health.minimal_system_prompt ? " · 极简提示词" : "";
+    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}${minimalTxt}`;
 
+    const exposedList = (models.exposed_models && models.exposed_models.length) ? models.exposed_models : (models.available_models || []);
     $("navSessCount").textContent = String(sessions.length);
-    $("navModelCount").textContent = String((models.available_models || []).length);
+    $("navModelCount").textContent = String(exposedList.length);
 
     // Hero KPIs
     $("kpiTotalTokens").textContent = fmtNum(tokens.total_tokens);
@@ -543,7 +558,7 @@
     $("kpiSessionHitSub").textContent = `HIT ${stats.cache_hits || 0} · FORK ${stats.cache_forks || 0} · RESUME ${stats.cache_resumes || 0} · MISS ${stats.cache_misses || 0}`;
 
     $("kpiSessionsPool").textContent = `${stats.open_sessions || 0} / ${stats.tracked_sessions || 0}`;
-    $("kpiModeSub").textContent = `模式: ${health.default_mode || "gateway"} · ${(models.available_models || []).length} 个模型`;
+    $("kpiModeSub").textContent = `模式: ${health.default_mode || "gateway"} · ${exposedList.length} 个模型`;
 
     // Breakdown legend + SVG trend chart
     const cached = Number(tokens.cached_tokens || 0);
@@ -558,12 +573,259 @@
     $("legReasoning").textContent = fmtNum(reasoning);
 
     renderTrendChart(recent, range ? range.bucket : "hour");
+    if (!liveStreamConnected && Array.isArray(data.live_sessions)) {
+      renderLiveSessions(data.live_sessions);
+    }
     renderModelStats(modelStats);
     renderRecentTurns(recent);
     renderSessionsTable(sessions);
     renderModelsTab(models, modelStats);
     renderSnippets(models);
     populateModelDatalist(models);
+  }
+
+  function formatLiveEffort(s) {
+    const eff = (s.reasoning_effort || "").trim();
+    if (!eff) return "无思考";
+    return s.reasoning_effort_auto ? `${eff} (auto)` : eff;
+  }
+
+  function formatLiveContext(s) {
+    const used = Number(s.context_used_tokens || 0);
+    const win = Number(s.context_window_size || 0);
+    const est = Number(s.context_estimated_tokens || 0);
+    const msgs = Number(s.total_messages || 0);
+    const msgLabel = msgs > 0 ? `${msgs} 条消息` : "当前对话";
+    if (used > 0) {
+      const main = win > 0 ? `${fmtCompact(used)} / ${fmtCompact(win)}` : `${fmtCompact(used)} tok`;
+      return { val: main, sub: msgLabel };
+    }
+    if (est > 0) {
+      return { val: `~${fmtCompact(est)} tok`, sub: `估算 · ${msgLabel}` };
+    }
+    return { val: msgLabel, sub: "上下文统计中" };
+  }
+
+  function formatLiveCache(s) {
+    const status = s.cache_status || "MISS";
+    const matched = `${Number(s.matched_messages || 0)}/${Number(s.total_messages || 0)}`;
+    if (typeof s.cache_hit_rate === "number" && !Number.isNaN(s.cache_hit_rate)) {
+      const pct = s.cache_hit_rate.toFixed(1) + "%";
+      const cls = s.cache_hit_rate >= 50 ? "text-green" : "";
+      const sub = status === "MISS" ? `MISS · ${matched}` : `${status} · ${matched}`;
+      return { val: pct, sub, cls };
+    }
+    if (status === "FORKED") {
+      return { val: "重建缓存", sub: `FORKED · ${matched}`, cls: "text-purple" };
+    }
+    return { val: "-", sub: `${status} · ${matched}`, cls: "" };
+  }
+
+  function formatLiveOutput(s) {
+    const outChars = Number(s.output_chars || 0);
+    const thoughtChars = Number(s.thought_chars || 0);
+    if (s.phase === "waiting") {
+      return { val: "0 字", sub: "等待上游首字" };
+    }
+    if (s.phase === "thinking" && outChars === 0) {
+      return { val: `${fmtNum(thoughtChars)} 字`, sub: "思考输出中" };
+    }
+    const sub = thoughtChars > 0 ? `思考 ${fmtNum(thoughtChars)} 字` : (s.completed ? (s.phase === "error" ? "已中断" : "生成完成") : (s.stream ? "SSE 流式" : "非流式"));
+    return { val: `${fmtNum(outChars)} 字`, sub };
+  }
+
+  function updateLiveElapsedClocks() {
+    const listEl = $("liveSessionsList");
+    if (!listEl) return;
+    const now = Date.now();
+    listEl.querySelectorAll("[data-live-started]").forEach((el) => {
+      const ts = Number(el.getAttribute("data-live-started") || 0);
+      const prefix = el.getAttribute("data-live-prefix") || "已耗时";
+      if (ts > 0) {
+        const sec = Math.max(0, (now - ts) / 1000);
+        el.textContent = `${prefix} ${sec.toFixed(1)}s`;
+      }
+    });
+  }
+
+  function syncLiveClockTimer(hasActive) {
+    if (hasActive && !liveTickTimer) {
+      liveTickTimer = setInterval(updateLiveElapsedClocks, 500);
+    } else if (!hasActive && liveTickTimer) {
+      clearInterval(liveTickTimer);
+      liveTickTimer = null;
+    }
+  }
+
+  function renderLiveSessions(sessions) {
+    const sec = $("liveSessionsSection");
+    const list = $("liveSessionsList");
+    const countEl = $("liveSessionsCount");
+    const pulseDot = $("livePulseDot");
+    if (!sec || !list) return;
+
+    const prevActiveIds = new Set(liveSessionsState.filter((x) => !x.completed).map((x) => x.run_id));
+    const nextList = Array.isArray(sessions) ? sessions : [];
+    const nextActiveList = nextList.filter((x) => !x.completed);
+    const nextActiveIds = new Set(nextActiveList.map((x) => x.run_id));
+    let anyFinished = false;
+    for (const id of prevActiveIds) {
+      if (!nextActiveIds.has(id)) {
+        anyFinished = true;
+        break;
+      }
+    }
+    liveSessionsState = nextList;
+
+    const hasRunning = nextActiveIds.size > 0;
+    const allWaiting = hasRunning && nextActiveList.every((x) => x.phase === "waiting");
+    if (countEl) {
+      countEl.textContent = String(nextList.length);
+      countEl.className = hasRunning ? (allWaiting ? "badge badge-warn" : "badge badge-ok") : "badge badge-muted";
+    }
+    if (pulseDot) {
+      pulseDot.classList.toggle("is-idle", !hasRunning);
+      pulseDot.classList.toggle("is-waiting", allWaiting);
+    }
+    sec.classList.toggle("is-waiting", allWaiting);
+    sec.classList.toggle("is-completed", nextList.length > 0 && !hasRunning);
+
+    if (!nextList.length) {
+      sec.classList.add("hidden");
+      list.innerHTML = "";
+      syncLiveClockTimer(false);
+      if (anyFinished) refreshDashboard();
+      return;
+    }
+
+    // Preserve user scroll position inside each live prompt box across 400ms progress updates.
+    const savedScrollTop = new Map();
+    list.querySelectorAll(".live-item[data-run-id]").forEach((el) => {
+      const p = el.querySelector(".live-prompt");
+      if (p && p.scrollTop > 0) {
+        savedScrollTop.set(el.getAttribute("data-run-id"), p.scrollTop);
+      }
+    });
+
+    sec.classList.remove("hidden");
+    const now = Date.now();
+    list.innerHTML = nextList.map((s) => {
+      let phaseBadge = '<span class="badge badge-ok">生成中</span>';
+      if (s.phase === "waiting") {
+        phaseBadge = '<span class="badge badge-warn">等待首字中</span>';
+      } else if (s.phase === "thinking") {
+        phaseBadge = '<span class="badge badge-purple">思考中</span>';
+      } else if (s.phase === "completed" || s.completed) {
+        phaseBadge = s.phase === "error"
+          ? '<span class="badge badge-danger">已中断</span>'
+          : '<span class="badge badge-muted">已完成</span>';
+      }
+
+      const effortText = formatLiveEffort(s);
+      const effortBadge = s.reasoning_effort
+        ? `<span class="badge badge-info">思考: ${esc(effortText)}</span>`
+        : `<span class="badge badge-muted">${esc(effortText)}</span>`;
+      const ctxInfo = formatLiveContext(s);
+      const cacheInfo = formatLiveCache(s);
+      const outInfo = formatLiveOutput(s);
+      const startedMs = s.started_at ? new Date(s.started_at).getTime() : now;
+      const clockPrefix = s.phase === "waiting" ? "已等待" : "已耗时";
+      const elapsedHTML = s.completed
+        ? `<span class="live-elapsed">总耗时 ${esc(fmtLatencyMs(s.total_latency_ms || Math.max(0, now - startedMs)))}</span>`
+        : `<span class="live-elapsed" data-live-started="${startedMs}" data-live-prefix="${clockPrefix}">${clockPrefix} ${Math.max(0, (now - startedMs) / 1000).toFixed(1)}s</span>`;
+      const ttftVal = s.phase === "waiting"
+        ? "等待中…"
+        : (s.completed && !s.first_token_at ? "-" : fmtLatencyMs(s.ttft_ms));
+      const ttftSub = s.phase === "waiting" ? "上游处理中" : "TTFT";
+      const promptTxt = (s.last_user_prompt || "").trim() || "(无文本提示词)";
+      const routedHint = s.routed_model_id && s.routed_model_id !== s.model_id ? `路由: ${s.routed_model_id}` : s.model_id;
+
+      return `<div class="live-item" data-run-id="${esc(s.run_id)}">
+        <div class="live-item-head">
+          <div class="live-item-tags">
+            ${phaseBadge}
+            <span class="live-model-name" title="${esc(routedHint)}">${esc(s.model_id || "-")}</span>
+            ${effortBadge}
+            ${cacheBadge(s.cache_status)}
+          </div>
+          ${elapsedHTML}
+        </div>
+        <div class="live-prompt">${esc(promptTxt)}</div>
+        <div class="live-metrics">
+          <div class="live-metric">
+            <span class="live-metric-label">上下文长度</span>
+            <span class="live-metric-val">${esc(ctxInfo.val)}</span>
+            <span class="live-metric-sub">${esc(ctxInfo.sub)}</span>
+          </div>
+          <div class="live-metric">
+            <span class="live-metric-label">缓存命中率</span>
+            <span class="live-metric-val ${cacheInfo.cls}">${esc(cacheInfo.val)}</span>
+            <span class="live-metric-sub">${esc(cacheInfo.sub)}</span>
+          </div>
+          <div class="live-metric">
+            <span class="live-metric-label">首字延迟</span>
+            <span class="live-metric-val">${esc(ttftVal)}</span>
+            <span class="live-metric-sub">${esc(ttftSub)}</span>
+          </div>
+          <div class="live-metric">
+            <span class="live-metric-label">${s.completed ? "本次输出" : "实时输出"}</span>
+            <span class="live-metric-val">${esc(outInfo.val)}</span>
+            <span class="live-metric-sub">${esc(outInfo.sub)}</span>
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+
+    if (savedScrollTop.size > 0) {
+      list.querySelectorAll(".live-item[data-run-id]").forEach((el) => {
+        const prevTop = savedScrollTop.get(el.getAttribute("data-run-id"));
+        if (prevTop > 0) {
+          const p = el.querySelector(".live-prompt");
+          if (p) p.scrollTop = prevTop;
+        }
+      });
+    }
+
+    syncLiveClockTimer(hasRunning);
+    if (anyFinished) refreshDashboard();
+  }
+
+  function connectLiveSessionsStream() {
+    if (typeof EventSource === "undefined") return;
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+    }
+    if (liveEventSource) {
+      try { liveEventSource.close(); } catch (_) {}
+      liveEventSource = null;
+    }
+
+    const es = new EventSource("/api/live-sessions?stream=1");
+    liveEventSource = es;
+
+    es.onopen = () => {
+      liveStreamConnected = true;
+      liveReconnectDelayMs = 1000;
+    };
+
+    const handleSnapshot = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data || "{}");
+        renderLiveSessions(parsed.sessions || []);
+      } catch (_) {}
+    };
+    es.addEventListener("snapshot", handleSnapshot);
+    es.onmessage = handleSnapshot;
+
+    es.onerror = () => {
+      liveStreamConnected = false;
+      try { es.close(); } catch (_) {}
+      if (liveEventSource === es) liveEventSource = null;
+      const delay = liveReconnectDelayMs;
+      liveReconnectDelayMs = Math.min(10000, Math.round(liveReconnectDelayMs * 1.6));
+      liveReconnectTimer = setTimeout(connectLiveSessionsStream, delay);
+    };
   }
 
   function renderModelStats(list) {
@@ -816,17 +1078,61 @@
 
     const chips = [];
     if (models.default_model) chips.push(`<span class="badge badge-purple">默认: ${esc(models.default_model)}</span>`);
+    chips.push('<span class="badge badge-info">API 仅暴露原名模型 · auto → medium · 严格校验档位</span>');
     if ((models.thought_levels || []).length) {
-      chips.push(`<span class="badge badge-muted">reasoning_effort: ${models.thought_levels.map((l) => esc(l.value)).join(" / ")}</span>`);
+      chips.push(`<span class="badge badge-muted">上游档位集合: ${models.thought_levels.map((l) => esc(l.value)).join(" / ")}</span>`);
     }
     if (models.warning) chips.push(`<span class="badge badge-warn">${esc(models.warning)}</span>`);
     $("thoughtLevelsBar").innerHTML = chips.join("");
 
+    const aggregateSpecStats = (spec) => {
+      const keys = new Set([spec.id]);
+      if (spec.direct_model_id) keys.add(spec.direct_model_id);
+      if (spec.variants) {
+        for (const vid of Object.values(spec.variants)) keys.add(vid);
+      }
+      let requests = 0;
+      let totalTokens = 0;
+      for (const k of keys) {
+        const st = statsMap[k];
+        if (!st) continue;
+        requests += Number(st.requests || 0);
+        totalTokens += Number((st.tokens && st.tokens.total_tokens) || 0);
+      }
+      return { requests, totalTokens };
+    };
+
     const rows = [];
-    for (const m of models.available_models || []) rows.push({ id: m.modelId, desc: m.name, kind: "available", label: "标准模型", badge: "badge-ok" });
-    for (const b of models.base_models || []) rows.push({ id: b.value, desc: b.name + " (动态思考)", kind: "base", label: "基础模型组", badge: "badge-info" });
+    const exposed = models.exposed_models || [];
+    for (const sp of exposed) {
+      const levels = Array.isArray(sp.supported_levels) ? sp.supported_levels : [];
+      const levelText = levels.length
+        ? `档位: ${levels.join(" / ")} (auto → medium)`
+        : "无思考档位";
+      const agg = aggregateSpecStats(sp);
+      rows.push({
+        id: sp.id,
+        desc: `${sp.name || sp.id} · ${levelText}`,
+        kind: "base",
+        label: levels.length ? "原名模型" : "原名模型 (直连)",
+        badge: "badge-ok",
+        requests: agg.requests,
+        totalTokens: agg.totalTokens,
+      });
+    }
     const aliases = models.aliases || {};
-    for (const k of Object.keys(aliases).sort()) rows.push({ id: k, desc: "→ " + aliases[k], kind: "alias", label: "配置别名", badge: "badge-purple" });
+    for (const k of Object.keys(aliases).sort()) {
+      const st = statsMap[k] || statsMap[aliases[k]];
+      rows.push({
+        id: k,
+        desc: "→ " + aliases[k],
+        kind: "alias",
+        label: "配置别名",
+        badge: "badge-purple",
+        requests: st ? Number(st.requests || 0) : 0,
+        totalTokens: st && st.tokens ? Number(st.tokens.total_tokens || 0) : 0,
+      });
+    }
 
     const q = ($("modelSearch").value || "").trim().toLowerCase();
     const tf = $("modelTypeFilter").value || "all";
@@ -838,13 +1144,12 @@
       return;
     }
     tbody.innerHTML = filtered.map((r) => {
-      const st = statsMap[r.id];
       return `<tr>
         <td data-label="模型 ID" class="mono"><strong>${esc(r.id)}</strong></td>
         <td data-label="名称 / 映射">${esc(r.desc || "-")}</td>
         <td data-label="类型"><span class="badge ${r.badge}">${r.label}</span></td>
-        <td data-label="请求数" class="num">${fmtNum(st ? st.requests : 0)}</td>
-        <td data-label="累计 Token" class="num">${fmtNum(st && st.tokens ? st.tokens.total_tokens : 0)}</td>
+        <td data-label="请求数" class="num">${fmtNum(r.requests)}</td>
+        <td data-label="累计 Token" class="num">${fmtNum(r.totalTokens)}</td>
         <td data-label="操作"><button class="btn btn-secondary btn-xs" data-copy-text="${esc(r.id)}" type="button">复制 ID</button></td>
       </tr>`;
     }).join("");
@@ -853,16 +1158,19 @@
   function renderSnippets(models) {
     const baseUrl = window.location.origin + "/v1";
     $("apiBaseUrlText").textContent = baseUrl;
-    const sample = models.default_model || ((models.available_models && models.available_models[0] && models.available_models[0].modelId) || "gemini-4-neon-high");
-    $("pythonSnippet").textContent = `from openai import OpenAI\n\nclient = OpenAI(base_url="${baseUrl}", api_key="<你的 API Key>")\nresp = client.chat.completions.create(\n    model="${sample}",\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(resp.choices[0].message.content)`;
+    const exposedFirst = models.exposed_models && models.exposed_models[0] && models.exposed_models[0].id;
+    const sample = models.default_model || exposedFirst || "gemini-4-neon";
+    $("pythonSnippet").textContent = `from openai import OpenAI\n\nclient = OpenAI(base_url="${baseUrl}", api_key="<你的 API Key>")\nresp = client.chat.completions.create(\n    model="${sample}",\n    reasoning_effort="medium",  # 可选: auto / low / medium / high / xhigh (视模型支持)\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(resp.choices[0].message.content)`;
   }
 
   function populateModelDatalist(models) {
     const dl = $("availableModelsDatalist");
     if (!dl) return;
     const ids = new Set();
-    for (const m of models.available_models || []) ids.add(m.modelId);
-    for (const b of models.base_models || []) ids.add(b.value);
+    for (const sp of models.exposed_models || []) ids.add(sp.id);
+    if (ids.size === 0) {
+      for (const b of models.base_models || []) ids.add(b.value);
+    }
     dl.innerHTML = Array.from(ids).map((id) => `<option value="${esc(id)}"></option>`).join("");
   }
 
@@ -936,6 +1244,7 @@
     $("cfg_debug").checked = Boolean(cfg.debug);
     $("cfg_agy_bin").value = cfg.agy_bin || "";
     $("cfg_agy_extra_args").value = (cfg.agy_extra_args || []).join("\n");
+    $("cfg_minimal_system_prompt").checked = Boolean(cfg.minimal_system_prompt);
     $("cfg_default_mode").value = cfg.default_mode || "gateway";
     $("cfg_thinking_format").value = cfg.thinking_format || "reasoning_content";
     $("cfg_default_model").value = cfg.default_model || "";
@@ -975,6 +1284,7 @@
       webui_require_api_key: $("cfg_webui_require_api_key").checked,
       agy_bin: $("cfg_agy_bin").value.trim(),
       agy_extra_args: extraArgs,
+      minimal_system_prompt: $("cfg_minimal_system_prompt").checked,
       default_mode: $("cfg_default_mode").value,
       thinking_format: $("cfg_thinking_format").value,
       default_model: $("cfg_default_model").value.trim(),
@@ -1207,6 +1517,7 @@
 
   refreshDashboard();
   refreshQuota(false);
+  connectLiveSessionsStream();
   setupAutoRefresh();
   setInterval(() => refreshQuota(false), 60000);
 })();

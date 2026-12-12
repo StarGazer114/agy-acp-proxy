@@ -140,9 +140,13 @@ type SessionRecord struct {
 	LastUsedAt      time.Time   `json:"last_used_at"`
 	HitCount        int64       `json:"hit_count"`
 	TurnCount       int64       `json:"turn_count"`
-	Tokens          TokenTotals `json:"tokens"`
-	TotalLatencyMs  int64       `json:"total_latency_ms"`
-	LastLatencyMs   int64       `json:"last_latency_ms"`
+	Tokens               TokenTotals `json:"tokens"`
+	TotalLatencyMs       int64       `json:"total_latency_ms"`
+	LastLatencyMs        int64       `json:"last_latency_ms"`
+	LastContextUsed      int         `json:"last_context_used,omitempty"`
+	ContextWindowSize    int         `json:"context_window_size,omitempty"`
+	LastTurnPromptTokens int64       `json:"last_turn_prompt_tokens,omitempty"`
+	LastTurnCachedTokens int64       `json:"last_turn_cached_tokens,omitempty"`
 
 	turnMu            sync.Mutex
 	inFlight          bool
@@ -160,15 +164,17 @@ func (s *SessionRecord) HeadHash() string {
 
 // RoutedTurn represents an acquired session ready to execute a single prompt turn.
 type RoutedTurn struct {
-	Record        *SessionRecord
-	Fingerprint   *RequestFingerprint
-	ExplicitKey   string
-	ModelID       string
-	CacheStatus   string
-	MatchedCount  int
-	TotalCount    int
-	DeltaMessages []openai.ChatMessage
-	IsFullReplay  bool
+	Record            *SessionRecord
+	Fingerprint       *RequestFingerprint
+	ExplicitKey       string
+	ModelID           string
+	CacheStatus       string
+	MatchedCount      int
+	TotalCount        int
+	DeltaMessages     []openai.ChatMessage
+	IsFullReplay      bool
+	ContextUsed       int
+	ContextWindowSize int
 }
 
 // ManagerStats tracks cache hit metrics, active session counts, and aggregate token usage.
@@ -585,7 +591,7 @@ func (m *Manager) activateCandidate(
 			// Normal continuation (or tail-edit / system-drift) on the active conversation session:
 			// fork a silent closed backup checkpoint first, then advance IN-PLACE on `s.SessionID`
 			// so upstream server-side Prompt KV Cache (keyed by sessionId) stays 100% warm!
-			m.createSilentBackupCheckpoint(ctx, s)
+			m.createSilentBackupCheckpoint(ctx, s, fp.FullSystemInstructions)
 		}
 	}
 
@@ -594,7 +600,7 @@ func (m *Manager) activateCandidate(
 		if err := m.evictIfNeeded(ctx); err != nil && m.debug {
 			log.Printf("[session] eviction warning: %v", err)
 		}
-		res, err := m.acpClient.ResumeSession(ctx, s.SessionID, s.Cwd, s.Mode)
+		res, err := m.acpClient.ResumeSession(ctx, s.SessionID, s.Cwd, fp.FullSystemInstructions, s.Mode)
 		if err != nil {
 			return nil, err
 		}
@@ -747,11 +753,11 @@ func buildRPDeltaMessages(kind matchKind, matchedCount, prevLen int, systemChang
 	}
 }
 
-func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *SessionRecord) {
+func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *SessionRecord, systemPrompt string) {
 	if active == nil || len(active.MsgHashes) == 0 {
 		return
 	}
-	res, err := m.acpClient.ForkSession(ctx, active.SessionID, active.Cwd, active.Mode)
+	res, err := m.acpClient.ForkSession(ctx, active.SessionID, active.Cwd, systemPrompt, active.Mode)
 	if err != nil || res == nil || strings.TrimSpace(res.SessionID) == "" {
 		if m.debug && err != nil {
 			log.Printf("[session] silent backup fork failed for %s (%v); continuing in-place", active.SessionID, err)
@@ -767,41 +773,53 @@ func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *Sess
 
 	now := time.Now().UTC()
 	backup := &SessionRecord{
-		SessionID:       res.SessionID,
-		ParentSessionID: active.SessionID,
-		IsCheckpoint:    true,
-		ExplicitKey:     active.ExplicitKey,
-		Mode:            active.Mode,
-		Cwd:             active.Cwd,
-		ModelID:         active.ModelID,
-		SystemPrompt:    active.SystemPrompt,
-		SystemHash:      active.SystemHash,
-		MsgHashes:       append([]string(nil), active.MsgHashes...),
-		ConvHashes:      append([]string(nil), active.ConvHashes...),
-		OpenInACP:       false,
-		CreatedAt:       now,
-		LastUsedAt:      now,
+		SessionID:         res.SessionID,
+		ParentSessionID:   active.SessionID,
+		IsCheckpoint:      true,
+		ExplicitKey:       active.ExplicitKey,
+		Mode:              active.Mode,
+		Cwd:               active.Cwd,
+		ModelID:           active.ModelID,
+		SystemPrompt:      active.SystemPrompt,
+		SystemHash:        active.SystemHash,
+		MsgHashes:         append([]string(nil), active.MsgHashes...),
+		ConvHashes:        append([]string(nil), active.ConvHashes...),
+		LastContextUsed:   active.LastContextUsed,
+		ContextWindowSize: active.ContextWindowSize,
+		OpenInACP:         false,
+		CreatedAt:         now,
+		LastUsedAt:        now,
 	}
 
 	m.mu.Lock()
 	m.sessions[backup.SessionID] = backup
-	// Keep only the newest defaultCheckpointDepth backup checkpoints for this active session.
+	// Keep only the newest checkpointDepth backup checkpoints for this active session.
+	maxDepth := m.checkpointDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultCheckpointDepth
+	}
 	var backups []*SessionRecord
 	for _, rec := range m.sessions {
 		if rec.ParentSessionID == active.SessionID && rec.IsCheckpoint && !rec.inFlight {
 			backups = append(backups, rec)
 		}
 	}
-	if len(backups) > defaultCheckpointDepth {
+	var prunedIDs []string
+	if len(backups) > maxDepth {
 		sort.Slice(backups, func(i, j int) bool {
 			return backups[i].LastUsedAt.Before(backups[j].LastUsedAt)
 		})
-		excess := len(backups) - defaultCheckpointDepth
+		excess := len(backups) - maxDepth
 		for i := 0; i < excess; i++ {
+			prunedIDs = append(prunedIDs, backups[i].SessionID)
 			delete(m.sessions, backups[i].SessionID)
 		}
 	}
 	m.mu.Unlock()
+
+	if len(prunedIDs) > 0 {
+		m.deleteFromCLIAsync(prunedIDs)
+	}
 }
 
 func (m *Manager) activateViaFork(
@@ -817,7 +835,7 @@ func (m *Manager) activateViaFork(
 		log.Printf("[session] eviction warning: %v", err)
 	}
 
-	res, err := m.acpClient.ForkSession(ctx, parent.SessionID, parent.Cwd, parent.Mode)
+	res, err := m.acpClient.ForkSession(ctx, parent.SessionID, parent.Cwd, fp.FullSystemInstructions, parent.Mode)
 	if err != nil {
 		return nil, err
 	}
@@ -829,6 +847,7 @@ func (m *Manager) activateViaFork(
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = m.acpClient.CloseSession(closeCtx, res.SessionID)
 		cancel()
+		m.deleteFromCLIAsync([]string{res.SessionID})
 		return nil, err
 	}
 
@@ -839,20 +858,22 @@ func (m *Manager) activateViaFork(
 	}
 
 	child := &SessionRecord{
-		SessionID:       res.SessionID,
-		ParentSessionID: parent.SessionID,
-		ExplicitKey:     childExplicitKey,
-		Mode:            parent.Mode,
-		Cwd:             parent.Cwd,
-		ModelID:         effectiveModel,
-		SystemPrompt:    parent.SystemPrompt,
-		SystemHash:      parent.SystemHash,
-		MsgHashes:       append([]string(nil), parent.MsgHashes...),
-		ConvHashes:      append([]string(nil), parent.ConvHashes...),
-		OpenInACP:       true,
-		CreatedAt:       now,
-		LastUsedAt:      now,
-		inFlight:        true,
+		SessionID:         res.SessionID,
+		ParentSessionID:   parent.SessionID,
+		ExplicitKey:       childExplicitKey,
+		Mode:              parent.Mode,
+		Cwd:               parent.Cwd,
+		ModelID:           effectiveModel,
+		SystemPrompt:      parent.SystemPrompt,
+		SystemHash:        parent.SystemHash,
+		MsgHashes:         append([]string(nil), parent.MsgHashes...),
+		ConvHashes:        append([]string(nil), parent.ConvHashes...),
+		LastContextUsed:   parent.LastContextUsed,
+		ContextWindowSize: parent.ContextWindowSize,
+		OpenInACP:         true,
+		CreatedAt:         now,
+		LastUsedAt:        now,
+		inFlight:          true,
 	}
 	child.turnMu.Lock()
 
@@ -901,16 +922,21 @@ func (m *Manager) activateViaFork(
 }
 
 func (m *Manager) releaseAndDeleteStale(s *SessionRecord) {
+	removed := false
 	m.mu.Lock()
 	if cur, ok := m.sessions[s.SessionID]; ok && cur == s {
 		delete(m.sessions, s.SessionID)
 		if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
 			delete(m.explicitIndex, s.ExplicitKey)
 		}
+		removed = true
 	}
 	s.inFlight = false
 	m.mu.Unlock()
 	s.turnMu.Unlock()
+	if removed {
+		m.deleteFromCLIAsync([]string{s.SessionID})
+	}
 }
 
 func (m *Manager) createFreshTurn(
@@ -937,6 +963,7 @@ func (m *Manager) createFreshTurn(
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = m.acpClient.CloseSession(closeCtx, res.SessionID)
 		cancel()
+		m.deleteFromCLIAsync([]string{res.SessionID})
 		return nil, err
 	}
 
@@ -1035,6 +1062,18 @@ func (m *Manager) CommitTurnWithUsage(
 	s.TotalLatencyMs += latencyMs
 	s.LastLatencyMs = latencyMs
 	s.Tokens.Add(turnTokens)
+	if turnTokens.PromptTokens > 0 {
+		s.LastTurnPromptTokens = turnTokens.PromptTokens
+		s.LastTurnCachedTokens = turnTokens.CachedTokens
+	}
+	if turn.ContextUsed > 0 {
+		s.LastContextUsed = turn.ContextUsed
+	} else if turnTokens.TotalTokens > 0 {
+		s.LastContextUsed = int(turnTokens.TotalTokens)
+	}
+	if turn.ContextWindowSize > 0 {
+		s.ContextWindowSize = turn.ContextWindowSize
+	}
 	if turn.CacheStatus == CacheStatusHit || turn.CacheStatus == CacheStatusResumed || turn.CacheStatus == CacheStatusForked {
 		s.HitCount++
 	}
@@ -1072,7 +1111,7 @@ func (m *Manager) CommitTurnWithUsage(
 		FinishReason:    finishReason,
 	})
 
-	toClose := m.pruneForkLineageLocked(s)
+	toClose, toDelete := m.pruneForkLineageLocked(s)
 	snapshot := m.snapshotLocked()
 	m.mu.Unlock()
 
@@ -1083,17 +1122,19 @@ func (m *Manager) CommitTurnWithUsage(
 		_ = m.acpClient.CloseSession(closeCtx, sid)
 		cancel()
 	}
+	if len(toDelete) > 0 {
+		m.deleteFromCLIAsync(toDelete)
+	}
 
 	if err := m.saveSnapshot(snapshot); err != nil && m.debug {
 		log.Printf("[session] persist store failed: %v", err)
 	}
 }
 
-func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
+func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) (toClose []string, toDelete []string) {
 	if committed == nil || committed.ParentSessionID == "" {
-		return nil
+		return nil, nil
 	}
-	var toClose []string
 	parentID := committed.ParentSessionID
 
 	// 1. Cap sibling branches under the same checkpoint (e.g. many consecutive regenerations).
@@ -1115,6 +1156,7 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 				toClose = append(toClose, victim.SessionID)
 				victim.OpenInACP = false
 			}
+			toDelete = append(toDelete, victim.SessionID)
 			delete(m.sessions, victim.SessionID)
 			if victim.ExplicitKey != "" && m.explicitIndex[victim.ExplicitKey] == victim.SessionID {
 				delete(m.explicitIndex, victim.ExplicitKey)
@@ -1134,6 +1176,7 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 				toClose = append(toClose, sid)
 				other.OpenInACP = false
 			}
+			toDelete = append(toDelete, sid)
 			delete(m.sessions, sid)
 			if other.ExplicitKey != "" && m.explicitIndex[other.ExplicitKey] == sid {
 				delete(m.explicitIndex, other.ExplicitKey)
@@ -1165,6 +1208,7 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 				toClose = append(toClose, anc.SessionID)
 				anc.OpenInACP = false
 			}
+			toDelete = append(toDelete, anc.SessionID)
 			delete(m.sessions, anc.SessionID)
 			if anc.ExplicitKey != "" && m.explicitIndex[anc.ExplicitKey] == anc.SessionID {
 				delete(m.explicitIndex, anc.ExplicitKey)
@@ -1174,7 +1218,7 @@ func (m *Manager) pruneForkLineageLocked(committed *SessionRecord) []string {
 		curID = nextID
 	}
 
-	return toClose
+	return toClose, toDelete
 }
 
 // AbortTurn releases the session lock after an error without logging telemetry.
@@ -1212,6 +1256,7 @@ func (m *Manager) abortTurnInternal(
 	}
 
 	var closeID string
+	var deleteID string
 	var snapshot persistedStore
 
 	m.mu.Lock()
@@ -1245,6 +1290,7 @@ func (m *Manager) abortTurnInternal(
 		if s.OpenInACP {
 			closeID = s.SessionID
 		}
+		deleteID = s.SessionID
 		delete(m.sessions, s.SessionID)
 		if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
 			delete(m.explicitIndex, s.ExplicitKey)
@@ -1262,6 +1308,9 @@ func (m *Manager) abortTurnInternal(
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = m.acpClient.CloseSession(closeCtx, closeID)
 		cancel()
+	}
+	if deleteID != "" {
+		m.deleteFromCLIAsync([]string{deleteID})
 	}
 	if recordTelemetry {
 		_ = m.saveSnapshot(snapshot)
@@ -1340,6 +1389,7 @@ func (m *Manager) evictIfNeeded(ctx context.Context) error {
 func (m *Manager) runCleanupPass(ctx context.Context) {
 	now := time.Now().UTC()
 	var toClose []*SessionRecord
+	var expiredIDs []string
 
 	m.mu.Lock()
 	changed := false
@@ -1356,6 +1406,7 @@ func (m *Manager) runCleanupPass(ctx context.Context) {
 				if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == sid {
 					delete(m.explicitIndex, s.ExplicitKey)
 				}
+				expiredIDs = append(expiredIDs, sid)
 				changed = true
 			}
 			continue
@@ -1389,11 +1440,16 @@ func (m *Manager) runCleanupPass(ctx context.Context) {
 			if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
 				delete(m.explicitIndex, s.ExplicitKey)
 			}
+			expiredIDs = append(expiredIDs, s.SessionID)
 		}
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		s.turnMu.Unlock()
 		_ = m.saveSnapshot(snap)
+	}
+
+	if len(expiredIDs) > 0 {
+		m.deleteFromCLI(ctx, expiredIDs)
 	}
 }
 
@@ -1426,9 +1482,13 @@ type SessionInfo struct {
 	OpenInACP       bool        `json:"open_in_acp"`
 	HitCount        int64       `json:"hit_count"`
 	TurnCount       int64       `json:"turn_count"`
-	Tokens          TokenTotals `json:"tokens"`
-	TotalLatencyMs  int64       `json:"total_latency_ms"`
-	LastLatencyMs   int64       `json:"last_latency_ms"`
+	Tokens               TokenTotals `json:"tokens"`
+	TotalLatencyMs       int64       `json:"total_latency_ms"`
+	LastLatencyMs        int64       `json:"last_latency_ms"`
+	LastContextUsed      int         `json:"last_context_used,omitempty"`
+	ContextWindowSize    int         `json:"context_window_size,omitempty"`
+	LastTurnPromptTokens int64       `json:"last_turn_prompt_tokens,omitempty"`
+	LastTurnCachedTokens int64       `json:"last_turn_cached_tokens,omitempty"`
 	CreatedAt       time.Time   `json:"created_at"`
 	LastUsedAt      time.Time   `json:"last_used_at"`
 }
@@ -1450,9 +1510,13 @@ func (m *Manager) ListSessions() []SessionInfo {
 			OpenInACP:       s.OpenInACP,
 			HitCount:        s.HitCount,
 			TurnCount:       s.TurnCount,
-			Tokens:          s.Tokens,
-			TotalLatencyMs:  s.TotalLatencyMs,
-			LastLatencyMs:   s.LastLatencyMs,
+			Tokens:               s.Tokens,
+			TotalLatencyMs:       s.TotalLatencyMs,
+			LastLatencyMs:        s.LastLatencyMs,
+			LastContextUsed:      s.LastContextUsed,
+			ContextWindowSize:    s.ContextWindowSize,
+			LastTurnPromptTokens: s.LastTurnPromptTokens,
+			LastTurnCachedTokens: s.LastTurnCachedTokens,
 			CreatedAt:       s.CreatedAt,
 			LastUsedAt:      s.LastUsedAt,
 		})
@@ -1638,7 +1702,7 @@ func (m *Manager) CloseOpenSession(ctx context.Context, sessionID string) bool {
 	return true
 }
 
-// DeleteSession closes and removes one session by ID.
+// DeleteSession closes and removes one session by ID, and deletes it from `agy` CLI storage.
 func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
 	m.mu.Lock()
 	s, ok := m.sessions[sessionID]
@@ -1660,16 +1724,20 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
 		_ = m.acpClient.CloseSession(closeCtx, sessionID)
 		cancel()
 	}
+	m.deleteFromCLI(ctx, []string{sessionID})
 	_ = m.saveSnapshot(snap)
 	return true
 }
 
-// ClearAll closes all open ACP sessions and clears the persisted session cache.
+// ClearAll closes all open ACP sessions, clears the persisted session cache, and deletes all
+// gateway-tracked conversation IDs from `agy` CLI storage.
 func (m *Manager) ClearAll(ctx context.Context) int {
 	m.mu.Lock()
 	var openIDs []string
+	allIDs := make([]string, 0, len(m.sessions))
 	count := len(m.sessions)
 	for sid, s := range m.sessions {
+		allIDs = append(allIDs, sid)
 		if s.OpenInACP {
 			openIDs = append(openIDs, sid)
 		}
@@ -1684,8 +1752,34 @@ func (m *Manager) ClearAll(ctx context.Context) int {
 		_ = m.acpClient.CloseSession(closeCtx, sid)
 		cancel()
 	}
+	if len(allIDs) > 0 {
+		m.deleteFromCLI(ctx, allIDs)
+	}
 	_ = m.saveSnapshot(snap)
 	return count
+}
+
+func (m *Manager) deleteFromCLI(ctx context.Context, sessionIDs []string) {
+	if m.acpClient == nil || len(sessionIDs) == 0 {
+		return
+	}
+	timeout := 15*time.Second + time.Duration(len(sessionIDs))*2*time.Second
+	if timeout > 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	delCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := m.acpClient.DeletePersistedSessions(delCtx, sessionIDs); err != nil && m.debug {
+		log.Printf("[session] warning: failed to delete CLI conversations %v: %v", sessionIDs, err)
+	}
+}
+
+func (m *Manager) deleteFromCLIAsync(sessionIDs []string) {
+	if m.acpClient == nil || len(sessionIDs) == 0 {
+		return
+	}
+	copied := append([]string(nil), sessionIDs...)
+	go m.deleteFromCLI(context.Background(), copied)
 }
 
 // Shutdown persists all tracked sessions and closes open ACP sessions cleanly.
@@ -1751,11 +1845,13 @@ func (m *Manager) loadStore() error {
 	}
 
 	now := time.Now().UTC()
+	var expiredIDs []string
 	for _, s := range store.Sessions {
 		if s == nil || s.SessionID == "" || len(s.MsgHashes) == 0 {
 			continue
 		}
 		if now.Sub(s.LastUsedAt) > m.persistTTL {
+			expiredIDs = append(expiredIDs, s.SessionID)
 			continue
 		}
 		s.OpenInACP = false
@@ -1764,6 +1860,10 @@ func (m *Manager) loadStore() error {
 		if s.ExplicitKey != "" {
 			m.explicitIndex[s.ExplicitKey] = s.SessionID
 		}
+	}
+	if len(expiredIDs) > 0 {
+		m.deleteFromCLIAsync(expiredIDs)
+		_ = m.saveSnapshot(m.snapshotLocked())
 	}
 	return nil
 }
@@ -1790,9 +1890,13 @@ func (m *Manager) snapshotLocked() persistedStore {
 			LastUsedAt:      s.LastUsedAt,
 			HitCount:        s.HitCount,
 			TurnCount:       s.TurnCount,
-			Tokens:          s.Tokens,
-			TotalLatencyMs:  s.TotalLatencyMs,
-			LastLatencyMs:   s.LastLatencyMs,
+			Tokens:               s.Tokens,
+			TotalLatencyMs:       s.TotalLatencyMs,
+			LastLatencyMs:        s.LastLatencyMs,
+			LastContextUsed:      s.LastContextUsed,
+			ContextWindowSize:    s.ContextWindowSize,
+			LastTurnPromptTokens: s.LastTurnPromptTokens,
+			LastTurnCachedTokens: s.LastTurnCachedTokens,
 		}
 		list = append(list, copied)
 	}

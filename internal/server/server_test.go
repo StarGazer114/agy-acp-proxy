@@ -25,11 +25,13 @@ import (
 const mockArgFlag = "-test.run=^TestHelperMockACP$"
 
 type mockPromptLog struct {
-	Method    string            `json:"method"`
-	SessionID string            `json:"session_id"`
-	Blocks    []acp.PromptBlock `json:"blocks,omitempty"`
-	Mode      string            `json:"mode,omitempty"`
-	PermKind  string            `json:"perm_kind,omitempty"`
+	Method       string            `json:"method"`
+	SessionID    string            `json:"session_id"`
+	ModelID      string            `json:"model_id,omitempty"`
+	SystemAppend string            `json:"system_append,omitempty"`
+	Blocks       []acp.PromptBlock `json:"blocks,omitempty"`
+	Mode         string            `json:"mode,omitempty"`
+	PermKind     string            `json:"perm_kind,omitempty"`
 }
 
 // TestHelperMockACP acts as a mock `agy acp` stdio server when invoked as a subprocess.
@@ -110,10 +112,24 @@ func TestHelperMockACP(t *testing.T) {
 						"result": map[string]interface{}{
 							"sessionId": sid,
 							"models": map[string]interface{}{
-								"currentModelId": "gemini-4-hydrogen-low",
+								"currentModelId": "gemini-4-hydrogen-high",
 								"availableModels": []map[string]string{
 									{"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+									{"modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)"},
+									{"modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+									{"modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)"},
+									{"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+									{"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
 									{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+									{"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+									{"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+									{"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon (Medium)"},
+									{"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+									{"modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)"},
+									{"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+									{"modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)"},
+									{"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"},
+									{"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
 								},
 							},
 							"configOptions": []map[string]interface{}{
@@ -121,6 +137,20 @@ func TestHelperMockACP(t *testing.T) {
 									"id": "model",
 									"options": []map[string]string{
 										{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+										{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+										{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+										{"value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)"},
+										{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+										{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+									},
+								},
+								{
+									"id": "thought_level",
+									"options": []map[string]string{
+										{"value": "low", "name": "Low"},
+										{"value": "medium", "name": "Medium"},
+										{"value": "high", "name": "High"},
+										{"value": "xhigh", "name": "Extra"},
 									},
 								},
 							},
@@ -133,17 +163,35 @@ func TestHelperMockACP(t *testing.T) {
 					sessionCounter++
 					sid := fmt.Sprintf("mock-fork-%d", sessionCounter)
 					sessionHistory[sid] = append([]string(nil), sessionHistory[p.SessionID]...)
-					appendLog(mockPromptLog{Method: "session/fork", SessionID: sid})
+					forkSys := ""
+					if p.Meta != nil && p.Meta.Antigravity != nil && p.Meta.Antigravity.SystemPrompt != nil {
+						forkSys = p.Meta.Antigravity.SystemPrompt.Append
+					}
+					appendLog(mockPromptLog{Method: "session/fork", SessionID: sid, SystemAppend: forkSys})
 					writeFrame(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"id":      msg.ID,
 						"result": map[string]interface{}{
 							"sessionId": sid,
 							"models": map[string]interface{}{
-								"currentModelId": "gemini-4-hydrogen-low",
+								"currentModelId": "gemini-4-hydrogen-high",
 								"availableModels": []map[string]string{
 									{"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+									{"modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)"},
+									{"modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+									{"modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)"},
+									{"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+									{"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
 									{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+									{"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+									{"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+									{"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon (Medium)"},
+									{"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+									{"modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)"},
+									{"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+									{"modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)"},
+									{"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"},
+									{"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
 								},
 							},
 						},
@@ -152,7 +200,11 @@ func TestHelperMockACP(t *testing.T) {
 				case "session/resume":
 					var p acp.SessionResumeParams
 					_ = json.Unmarshal(msg.Params, &p)
-					appendLog(mockPromptLog{Method: "session/resume", SessionID: p.SessionID})
+					resumeSys := ""
+					if p.Meta != nil && p.Meta.Antigravity != nil && p.Meta.Antigravity.SystemPrompt != nil {
+						resumeSys = p.Meta.Antigravity.SystemPrompt.Append
+					}
+					appendLog(mockPromptLog{Method: "session/resume", SessionID: p.SessionID, SystemAppend: resumeSys})
 					writeFrame(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"id":      msg.ID,
@@ -167,6 +219,9 @@ func TestHelperMockACP(t *testing.T) {
 					})
 
 				case "session/set_model":
+					var p acp.SetModelParams
+					_ = json.Unmarshal(msg.Params, &p)
+					appendLog(mockPromptLog{Method: "session/set_model", SessionID: p.SessionID, ModelID: p.ModelID})
 					writeFrame(map[string]interface{}{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]interface{}{}})
 
 				case "session/set_config_option":
@@ -231,6 +286,9 @@ func TestHelperMockACP(t *testing.T) {
 					if strings.Contains(promptStr, "SLOW_STREAM") {
 						time.Sleep(1500 * time.Millisecond)
 					}
+					if strings.Contains(promptStr, "HOLD_BEFORE_FIRST_TOKEN") {
+						time.Sleep(300 * time.Millisecond)
+					}
 					writeFrame(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"method":  "session/update",
@@ -264,6 +322,22 @@ func TestHelperMockACP(t *testing.T) {
 							},
 						},
 					})
+
+					if strings.Contains(promptStr, "HOLD_DURING_STREAM") {
+						time.Sleep(500 * time.Millisecond)
+						writeFrame(map[string]interface{}{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]interface{}{
+								"sessionId": p.SessionID,
+								"update": map[string]interface{}{
+									"sessionUpdate": "usage_update",
+									"used":          4200,
+									"size":          1048576,
+								},
+							},
+						})
+					}
 
 					cached := 0
 					uncachedInput := 1500
@@ -334,7 +408,8 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 
 	// 2. Turn 1: MISS
 	turn1Req := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
 			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
@@ -354,7 +429,8 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 
 	// 3. Turn 2 (without explicit session ID, and dropping reasoning_content): HIT + delta only!
 	turn2Req := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
 			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
@@ -390,8 +466,9 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 
 	// 4. Turn 3 after restart: RESUMED via session/resume on same sessionId + streaming SSE!
 	turn3Req := openai.ChatCompletionRequest{
-		Model:  "gemini-4-hydrogen-low",
-		Stream: true,
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
+		Stream:          true,
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(`"Be concise."`)},
 			{Role: "user", Content: json.RawMessage(`"Remember code X99"`)},
@@ -414,7 +491,8 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 
 	// 5. Tool call roundtrip + permission check (gateway rejects, agent allows).
 	toolReq1 := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Tools: []openai.Tool{{
 			Type: "function",
 			Function: openai.ToolFunction{
@@ -433,8 +511,9 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 	toolCallID := tr1.Choices[0].Message.ToolCalls[0].ID
 
 	toolReq2 := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
-		Tools: toolReq1.Tools,
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
+		Tools:           toolReq1.Tools,
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: json.RawMessage(`"USE_TOOL TRIGGER_PERM"`)},
 			{Role: "assistant", Content: json.RawMessage(`null`), ToolCalls: tr1.Choices[0].Message.ToolCalls},
@@ -451,8 +530,9 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 
 	// Test agent mode permission approval.
 	_, _ = postChat(t, ts2.URL, openai.ChatCompletionRequest{
-		Model:    "gemini-4-hydrogen-low:agent",
-		Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"TRIGGER_PERM"`)}},
+		Model:           "gemini-4-hydrogen:agent",
+		ReasoningEffort: "low",
+		Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"TRIGGER_PERM"`)}},
 	}, nil)
 
 	// Verify mock ACP logs prove delta-only forwarding and permission decisions.
@@ -462,16 +542,23 @@ func TestServerCacheHitResumeStreamingAndTools(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
 	var promptCalls []mockPromptLog
+	var resumeCalls []mockPromptLog
 	var permReplies []string
 	for _, l := range lines {
 		var entry mockPromptLog
 		if err := json.Unmarshal([]byte(l), &entry); err == nil {
 			if entry.Method == "session/prompt" {
 				promptCalls = append(promptCalls, entry)
+			} else if entry.Method == "session/resume" {
+				resumeCalls = append(resumeCalls, entry)
 			} else if entry.Method == "permission_reply" {
 				permReplies = append(permReplies, entry.PermKind)
 			}
 		}
+	}
+
+	if len(resumeCalls) == 0 || !strings.Contains(resumeCalls[0].SystemAppend, "Be concise.") {
+		t.Fatalf("expected session/resume to carry systemPrompt.append containing user system prompt, got %+v", resumeCalls)
 	}
 
 	if len(promptCalls) < 3 {
@@ -536,13 +623,15 @@ func TestWebUIDashboardAndConfigHotReload(t *testing.T) {
 
 	// 2. Run 2 chat turns and inspect /api/dashboard token & model telemetry.
 	r1, hdr1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model:    "gemini-4-hydrogen-low",
-		Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"Turn one"`)}},
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
+		Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"Turn one"`)}},
 	}, nil)
 	sid := hdr1.Get("X-AGY-Session-Id")
 
 	_, _ = postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: json.RawMessage(`"Turn one"`)},
 			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
@@ -635,6 +724,27 @@ func TestWebUIDashboardAndConfigHotReload(t *testing.T) {
 	}
 	if r3.Choices[0].Message.Content == nil || !strings.Contains(*r3.Choices[0].Message.Content, "<think>") {
 		t.Fatalf("expected <think> tag after hot-reloading thinking_format=think_tags, got %+v", r3.Choices[0].Message.Content)
+	}
+
+	// Verify deleting model_aliases via PUT /api/config actually removes them (no Go map-merge resurrection).
+	cfgEnvelope.Config.ModelAliases = map[string]string{}
+	clearBytes, _ := json.Marshal(cfgEnvelope.Config)
+	clearReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/config", bytes.NewReader(clearBytes))
+	clearReq.Header.Set("Content-Type", "application/json")
+	clearResp, err := http.DefaultClient.Do(clearReq)
+	if err != nil {
+		t.Fatalf("PUT /api/config (clear aliases) failed: %v", err)
+	}
+	var clearedEnv struct {
+		Config config.Config `json:"config"`
+	}
+	_ = json.NewDecoder(clearResp.Body).Decode(&clearedEnv)
+	_ = clearResp.Body.Close()
+	if clearResp.StatusCode != http.StatusOK || len(clearedEnv.Config.ModelAliases) != 0 {
+		t.Fatalf("expected model_aliases to be cleared, got status=%d aliases=%+v", clearResp.StatusCode, clearedEnv.Config.ModelAliases)
+	}
+	if len(srv.getConfig().ModelAliases) != 0 {
+		t.Fatalf("expected server runtime model_aliases to be empty, got %+v", srv.getConfig().ModelAliases)
 	}
 
 	// 5. Reset stats preserves cached sessions while zeroing token counters.
@@ -831,7 +941,8 @@ func TestServerChunkedPromptIngestion(t *testing.T) {
 	longPart1 := strings.Repeat("这是第一段测试小说上下文，用来验证多轮自动分片不会截断任何字节。\n\n", 120)
 	longTail := "FINAL_MARKER_OK"
 	req1 := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: json.RawMessage(mustJSON(longPart1 + longTail))},
 		},
@@ -875,8 +986,9 @@ func TestServerChunkedPromptIngestion(t *testing.T) {
 
 	// Subsequent short turn must HIT cache cleanly on the same session.
 	req2 := openai.ChatCompletionRequest{
-		Model:  "gemini-4-hydrogen-low",
-		Stream: true,
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
+		Stream:          true,
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: json.RawMessage(mustJSON(longPart1 + longTail))},
 			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
@@ -916,8 +1028,9 @@ func TestServerSSEHeartbeatAndNoConnectionHeader(t *testing.T) {
 	defer ts.Close()
 
 	body, hdr := postChatRaw(t, ts.URL, openai.ChatCompletionRequest{
-		Model:  "gemini-4-hydrogen-low",
-		Stream: true,
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
+		Stream:          true,
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: json.RawMessage(`"SLOW_STREAM heartbeat test"`)},
 		},
@@ -1037,7 +1150,8 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 
 	// Turn 1: MISS -> creates root session S1
 	resp1, hdr1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
 		},
@@ -1050,7 +1164,8 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	// Turn 2: HIT -> creates silent backup checkpoint of S1, then executes IN-PLACE on S1
 	// so upstream server-side KV cache (keyed by sessionId) stays warm!
 	resp2, hdr2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
 			{Role: "assistant", Content: rawStr(a1)},
@@ -1067,7 +1182,8 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 
 	// Turn 2 Regenerate (user clicks refresh on A2): should hit silent backup checkpoint with FORKED!
 	resp2Retry, hdr2Retry := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
 			{Role: "assistant", Content: rawStr(a1)},
@@ -1088,7 +1204,8 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 
 	// Turn 3 advancing from regenerated A2: HIT in-place on sidRetry (KV cache stays warm on sidRetry!)
 	_, hdr3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "user", Content: rawStr("Write paragraph 1 about the sea.")},
 			{Role: "assistant", Content: rawStr(a1)},
@@ -1110,6 +1227,24 @@ func TestServerForkCheckpointsRegenerateAndPrune(t *testing.T) {
 	stats := mgr.Stats()
 	if stats.CacheMisses != 1 || stats.CacheHits != 2 || stats.CacheForks != 1 {
 		t.Fatalf("unexpected stats after fork workflow: %+v", stats)
+	}
+
+	forkLogBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read fork mock log: %v", err)
+	}
+	forkChecked := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(forkLogBytes)), "\n") {
+		var entry mockPromptLog
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Method == "session/fork" {
+			forkChecked++
+			if strings.TrimSpace(entry.SystemAppend) == "" {
+				t.Fatalf("expected session/fork to include _meta.antigravity.systemPrompt.append, got empty")
+			}
+		}
+	}
+	if forkChecked == 0 {
+		t.Fatalf("expected at least 1 session/fork call in log")
 	}
 	_ = resp2
 }
@@ -1341,7 +1476,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 
 	// Turn 1 (MISS) -> S1 has 2 messages.
 	r1, h1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysBase))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1356,7 +1492,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	// Turn 2 (HIT on S1, with volatile clock change in system prompt) -> S1 has 4 messages + backup checkpoint at 2.
 	sysTick := "You are an RP narrator.\nRule 1: Write rich atmospheric prose.\nRule 2: Keep characters strictly in-character.\nRule 3: Never break immersion.\nCurrent Time: 2026-12-08 00:03:45"
 	r2, h2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysTick))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1372,7 +1509,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 
 	// Warm Regenerate #1, #2, #3 of Turn 2 -> must stay on SAME warm session sid1 (HIT) when RPWarmRegen is enabled.
 	regenReq := openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysTick))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1400,7 +1538,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	// Minor Tail-Edit Continuation (<=35% change): user trims/tweaks end of AI reply -> stays HIT on sid2.
 	editedA2 := a2 + " [ok]"
 	r3, h3 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysTick))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1419,7 +1558,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 	// Dynamic System / Lorebook Drift: small World Info line added -> stays HIT on sid2 and sends line-level diff!
 	sysLorebook := "You are an RP narrator.\nRule 1: Write rich atmospheric prose.\nRule 2: Keep characters strictly in-character.\nRule 3: Never break immersion.\n[World Info: Stranger enters.]"
 	r4, h4 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1439,7 +1579,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 
 	// Normal Turn 5 on sysLorebook -> HIT on sid2, and saves a clean backup checkpoint with sysLorebook at 8 messages.
 	_, h5Normal := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1460,7 +1601,8 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 
 	// Major Tail-Edit (>35% complete plot rewrite of Turn 5 reply) -> guard rejects in-place edit and falls back cleanly to FORKED!
 	_, h6 := postChat(t, ts.URL, openai.ChatCompletionRequest{
-		Model: "gemini-4-hydrogen-low",
+		Model:           "gemini-4-hydrogen",
+		ReasoningEffort: "low",
 		Messages: []openai.ChatMessage{
 			{Role: "system", Content: json.RawMessage(mustJSON(sysLorebook))},
 			{Role: "user", Content: json.RawMessage(`"Scene 1: enter the tavern"`)},
@@ -1492,6 +1634,330 @@ func TestServerRPCacheOptimizations(t *testing.T) {
 			t.Fatalf("expected mock ACP prompt log to contain %q", marker)
 		}
 	}
+}
+
+func TestServerModelExposureAndStrictThinkingRouting(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "acp_calls.jsonl")
+	t.Setenv("MOCK_ACP_LOG", logPath)
+
+	cfg := config.DefaultConfig()
+	cfg.SessionStorePath = storePath
+	cfg.ConfigFilePath = filepath.Join(tmpDir, "config.json")
+	cfg.WorkspaceDir = tmpDir
+	cfg.GatewayWorkspaceDir = filepath.Join(tmpDir, "gw")
+	cfg.ModelAliases = map[string]string{
+		"gpt-4o":   "gemini-4-neon",
+		"fast-low": "gemini-4-hydrogen-low",
+	}
+
+	acpClient := acp.NewCustomClient(os.Args[0], []string{mockArgFlag}, false)
+	defer acpClient.Close()
+	mgr, err := session.NewManager(acpClient, storePath, 16, 10*time.Minute, 1*time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	srv := New(cfg, os.Args[0], acpClient, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. GET /v1/models must ONLY expose base models + aliases, never thinking-level variants.
+	resp, err := http.Get(ts.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models failed: %v", err)
+	}
+	var list openai.ModelList
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	exposedSet := map[string]bool{}
+	for _, m := range list.Data {
+		exposedSet[m.ID] = true
+	}
+	for _, want := range []string{
+		"gemini-4-hydrogen",
+		"gemini-4-neon",
+		"gemini-4-carbon",
+		"gemini-pro-orchestrator",
+		"gemini-pro-orchestrator-neon",
+		"claude-opus-5-5",
+		"gpt-4o",
+		"fast-low",
+	} {
+		if !exposedSet[want] {
+			t.Fatalf("expected /v1/models to expose %q, got %+v", want, list.Data)
+		}
+	}
+	for _, hidden := range []string{
+		"gemini-4-hydrogen-low",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-xhigh",
+		"gemini-4-neon-high",
+		"gemini-4-neon-xhigh",
+		"gemini-4-carbon-medium",
+		"claude-opus-5-5-high",
+	} {
+		if exposedSet[hidden] {
+			t.Fatalf("/v1/models must NOT expose thinking-level variant %q", hidden)
+		}
+	}
+
+	// 2. Auto thinking level (omitted & explicit "auto") routes thinking models to upstream `medium`
+	//    and non-thinking models directly to themselves.
+	casesOK := []struct {
+		name           string
+		req            openai.ChatCompletionRequest
+		wantRouted     string
+		wantEffort     string
+		wantRespModel  string
+	}{
+		{
+			name: "omitted effort -> medium",
+			req: openai.ChatCompletionRequest{
+				Model:    "gemini-4-neon",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-auto-omit"`)}},
+			},
+			wantRouted:    "gemini-4-neon-medium",
+			wantEffort:    "medium",
+			wantRespModel: "gemini-4-neon",
+		},
+		{
+			name: "explicit auto -> medium",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-4-carbon",
+				ReasoningEffort: "auto",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-auto-explicit"`)}},
+			},
+			wantRouted:    "gemini-4-carbon-medium",
+			wantEffort:    "medium",
+			wantRespModel: "gemini-4-carbon",
+		},
+		{
+			name: "explicit xhigh on neon -> neon-xhigh",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-4-neon",
+				ReasoningEffort: "xhigh",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-xhigh"`)}},
+			},
+			wantRouted:    "gemini-4-neon-xhigh",
+			wantEffort:    "xhigh",
+			wantRespModel: "gemini-4-neon",
+		},
+		{
+			name: "object-style reasoning.effort high on claude",
+			req: openai.ChatCompletionRequest{
+				Model:     "claude-opus-5-5",
+				Reasoning: &openai.ReasoningConfig{Effort: "HIGH"},
+				Messages:  []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-obj-effort"`)}},
+			},
+			wantRouted:    "claude-opus-5-5-high",
+			wantEffort:    "high",
+			wantRespModel: "claude-opus-5-5",
+		},
+		{
+			name: "non-thinking orchestrator with omitted effort -> direct",
+			req: openai.ChatCompletionRequest{
+				Model:    "gemini-pro-orchestrator-neon",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-orch-omit"`)}},
+			},
+			wantRouted:    "gemini-pro-orchestrator-neon",
+			wantEffort:    "",
+			wantRespModel: "gemini-pro-orchestrator-neon",
+		},
+		{
+			name: "non-thinking orchestrator with auto -> direct",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-pro-orchestrator",
+				ReasoningEffort: "auto",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-orch-auto"`)}},
+			},
+			wantRouted:    "gemini-pro-orchestrator",
+			wantEffort:    "",
+			wantRespModel: "gemini-pro-orchestrator",
+		},
+		{
+			name: "alias to base model with auto -> medium",
+			req: openai.ChatCompletionRequest{
+				Model:    "gpt-4o",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-alias-auto"`)}},
+			},
+			wantRouted:    "gemini-4-neon-medium",
+			wantEffort:    "medium",
+			wantRespModel: "gpt-4o",
+		},
+		{
+			name: "alias to base model with xhigh -> xhigh",
+			req: openai.ChatCompletionRequest{
+				Model:           "gpt-4o",
+				ReasoningEffort: "xhigh",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-alias-xhigh"`)}},
+			},
+			wantRouted:    "gemini-4-neon-xhigh",
+			wantEffort:    "xhigh",
+			wantRespModel: "gpt-4o",
+		},
+		{
+			name: "alias to fixed variant with auto -> honors configured variant",
+			req: openai.ChatCompletionRequest{
+				Model:    "fast-low",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-alias-fixed"`)}},
+			},
+			wantRouted:    "gemini-4-hydrogen-low",
+			wantEffort:    "low",
+			wantRespModel: "fast-low",
+		},
+		{
+			name: "omitted model uses default base model with auto -> medium",
+			req: openai.ChatCompletionRequest{
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"case-default-model"`)}},
+			},
+			wantRouted:    "gemini-4-hydrogen-medium",
+			wantEffort:    "medium",
+			wantRespModel: "gemini-4-hydrogen",
+		},
+	}
+
+	for _, tc := range casesOK {
+		t.Run(tc.name, func(t *testing.T) {
+			r, hdr := postChat(t, ts.URL, tc.req, nil)
+			if hdr.Get("X-AGY-Routed-Model") != tc.wantRouted {
+				t.Fatalf("X-AGY-Routed-Model got %q, want %q", hdr.Get("X-AGY-Routed-Model"), tc.wantRouted)
+			}
+			if hdr.Get("X-AGY-Reasoning-Effort") != tc.wantEffort {
+				t.Fatalf("X-AGY-Reasoning-Effort got %q, want %q", hdr.Get("X-AGY-Reasoning-Effort"), tc.wantEffort)
+			}
+			if r.Model != tc.wantRespModel {
+				t.Fatalf("response model got %q, want %q", r.Model, tc.wantRespModel)
+			}
+		})
+	}
+
+	// Verify upstream ACP `session/set_model` actually received the exact routed variant IDs.
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read mock log: %v", err)
+	}
+	seenSetModels := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+		var entry mockPromptLog
+		if err := json.Unmarshal([]byte(line), &entry); err == nil && entry.Method == "session/set_model" {
+			seenSetModels[entry.ModelID] = true
+		}
+	}
+	for _, wantUpstream := range []string{
+		"gemini-4-neon-medium",
+		"gemini-4-carbon-medium",
+		"gemini-4-neon-xhigh",
+		"claude-opus-5-5-high",
+		"gemini-pro-orchestrator-neon",
+		"gemini-4-hydrogen-medium",
+	} {
+		if !seenSetModels[wantUpstream] {
+			t.Fatalf("expected upstream session/set_model(%q), got set_models=%v", wantUpstream, seenSetModels)
+		}
+	}
+
+	// 3. Strict rejection cases (must all return HTTP 400 with explicit error codes).
+	casesErr := []struct {
+		name     string
+		req      openai.ChatCompletionRequest
+		wantCode string
+	}{
+		{
+			name: "direct request to variant model rejected",
+			req: openai.ChatCompletionRequest{
+				Model:    "gemini-4-neon-high",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-variant"`)}},
+			},
+			wantCode: "variant_model_not_exposed",
+		},
+		{
+			name: "unsupported xhigh on carbon rejected",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-4-carbon",
+				ReasoningEffort: "xhigh",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-carbon-xhigh"`)}},
+			},
+			wantCode: "unsupported_reasoning_effort",
+		},
+		{
+			name: "unsupported none on neon rejected",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-4-neon",
+				ReasoningEffort: "none",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-neon-none"`)}},
+			},
+			wantCode: "unsupported_reasoning_effort",
+		},
+		{
+			name: "unsupported minimal on claude rejected",
+			req: openai.ChatCompletionRequest{
+				Model:           "claude-opus-5-5",
+				ReasoningEffort: "minimal",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-claude-minimal"`)}},
+			},
+			wantCode: "unsupported_reasoning_effort",
+		},
+		{
+			name: "explicit thinking level on non-thinking orchestrator rejected",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-pro-orchestrator-neon",
+				ReasoningEffort: "low",
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-orch-low"`)}},
+			},
+			wantCode: "unsupported_reasoning_effort",
+		},
+		{
+			name: "unknown model rejected",
+			req: openai.ChatCompletionRequest{
+				Model:    "nonexistent-model",
+				Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-unknown"`)}},
+			},
+			wantCode: "model_not_found",
+		},
+		{
+			name: "conflicting reasoning_effort and reasoning.effort rejected",
+			req: openai.ChatCompletionRequest{
+				Model:           "gemini-4-neon",
+				ReasoningEffort: "low",
+				Reasoning:       &openai.ReasoningConfig{Effort: "high"},
+				Messages:        []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"err-conflict"`)}},
+			},
+			wantCode: "conflicting_reasoning_effort",
+		},
+	}
+
+	for _, tc := range casesErr {
+		t.Run(tc.name, func(t *testing.T) {
+			errResp := postChatExpectError(t, ts.URL, tc.req, http.StatusBadRequest)
+			if errResp.Error.Code != tc.wantCode {
+				t.Fatalf("error code got %q, want %q (msg=%q)", errResp.Error.Code, tc.wantCode, errResp.Error.Message)
+			}
+		})
+	}
+}
+
+func postChatExpectError(t *testing.T, baseURL string, req openai.ChatCompletionRequest, wantStatus int) openai.ErrorResponse {
+	t.Helper()
+	b, _ := json.Marshal(req)
+	resp, err := http.Post(baseURL+"/v1/chat/completions", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("expected status %d, got %d: %s", wantStatus, resp.StatusCode, string(body))
+	}
+	var out openai.ErrorResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode error response JSON failed: %v\nbody: %s", err, string(body))
+	}
+	return out
 }
 
 func maxInt(a, b int) int {

@@ -31,6 +31,12 @@ type RequestFingerprint struct {
 // SplitAndFingerprint splits leading system/developer messages from conversation turns,
 // builds the effective system instructions, and computes cumulative SHA-256 chain hashes.
 func SplitAndFingerprint(mode, cwd string, req *openai.ChatCompletionRequest) (*RequestFingerprint, error) {
+	return SplitAndFingerprintWithOptions(mode, cwd, req, false)
+}
+
+// SplitAndFingerprintWithOptions works like SplitAndFingerprint and optionally omits the
+// gateway anti-tool rules block when minimalSystemPrompt is enabled on the ACP process.
+func SplitAndFingerprintWithOptions(mode, cwd string, req *openai.ChatCompletionRequest, minimalSystemPrompt bool) (*RequestFingerprint, error) {
 	if req == nil || len(req.Messages) == 0 {
 		return nil, fmt.Errorf("messages must not be empty")
 	}
@@ -61,13 +67,13 @@ func SplitAndFingerprint(mode, cwd string, req *openai.ChatCompletionRequest) (*
 	if toolsEnabled {
 		activeTools = req.Tools
 	}
-	fullSystem := bridge.BuildSystemInstructions(mode, userSystem, activeTools, req.ToolChoice)
-	sysHash := computeSystemHash(mode, cwd, userSystem, activeTools)
+	fullSystem := bridge.BuildSystemInstructionsWithOptions(mode, userSystem, activeTools, req.ToolChoice, minimalSystemPrompt)
+	sysHash := computeSystemHash(mode, cwd, userSystem, activeTools, minimalSystemPrompt)
 
 	hashes := make([]string, len(conv))
 	convHashes := make([]string, len(conv))
 	prev := sysHash
-	prevConv := computeConvRootHash(mode, cwd, activeTools)
+	prevConv := computeConvRootHash(mode, cwd, activeTools, minimalSystemPrompt)
 	for i := range conv {
 		digest := canonicalMessageDigest(conv[i])
 		prev = ChainHash(prev, digest)
@@ -113,7 +119,7 @@ func AssistantMessageDigest(contentText string, toolCalls []openai.ToolCall) str
 	return canonicalMessageDigest(msg)
 }
 
-func computeSystemHash(mode, cwd, userSystem string, tools []openai.Tool) string {
+func computeSystemHash(mode, cwd, userSystem string, tools []openai.Tool, minimalSystemPrompt bool) string {
 	type canonTool struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description,omitempty"`
@@ -129,23 +135,25 @@ func computeSystemHash(mode, cwd, userSystem string, tools []openai.Tool) string
 		})
 	}
 	payload := struct {
-		Mode   string      `json:"mode"`
-		Cwd    string      `json:"cwd"`
-		System string      `json:"system"`
-		Tools  []canonTool `json:"tools,omitempty"`
+		Mode                string      `json:"mode"`
+		Cwd                 string      `json:"cwd"`
+		MinimalSystemPrompt bool        `json:"minimal_system_prompt,omitempty"`
+		System              string      `json:"system"`
+		Tools               []canonTool `json:"tools,omitempty"`
 	}{
-		Mode:   mode,
-		Cwd:    cwd,
-		System: normalizeSystemForHash(userSystem),
-		Tools:  canonTools,
+		Mode:                mode,
+		Cwd:                 cwd,
+		MinimalSystemPrompt: minimalSystemPrompt,
+		System:              normalizeSystemForHash(userSystem),
+		Tools:               canonTools,
 	}
 	b, _ := json.Marshal(payload)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-func computeConvRootHash(mode, cwd string, tools []openai.Tool) string {
-	return computeSystemHash(mode, cwd, "__conv_root__", tools)
+func computeConvRootHash(mode, cwd string, tools []openai.Tool, minimalSystemPrompt bool) string {
+	return computeSystemHash(mode, cwd, "__conv_root__", tools, minimalSystemPrompt)
 }
 
 var (

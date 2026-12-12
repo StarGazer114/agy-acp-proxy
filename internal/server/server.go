@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"agy_acp/internal/acp"
 	"agy_acp/internal/bridge"
@@ -34,6 +36,7 @@ type Server struct {
 	acpClient    *acp.Client
 	sessionMgr   *session.Manager
 	quotaFetcher *quota.Fetcher
+	liveTracker  *liveSessionTracker
 	startedAt    time.Time
 	uiHandler    http.Handler
 	mux          *http.ServeMux
@@ -43,12 +46,13 @@ type Server struct {
 func New(cfg config.Config, agyBin string, acpClient *acp.Client, sessionMgr *session.Manager) *Server {
 	cfg.Normalize()
 	s := &Server{
-		cfg:        cfg,
-		agyBin:     agyBin,
-		acpClient:  acpClient,
-		sessionMgr: sessionMgr,
-		startedAt:  time.Now().UTC(),
-		mux:        http.NewServeMux(),
+		cfg:         cfg,
+		agyBin:      agyBin,
+		acpClient:   acpClient,
+		sessionMgr:  sessionMgr,
+		liveTracker: newLiveSessionTracker(),
+		startedAt:   time.Now().UTC(),
+		mux:         http.NewServeMux(),
 	}
 	s.quotaFetcher = quota.NewFetcher(quota.DefaultEndpoint, quota.DefaultTokenPath(), func(ctx context.Context) error {
 		_, err := s.acpClient.ListModels(ctx)
@@ -101,6 +105,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("/api/auth/api-key", s.handleAuthAPIKey)
 	s.mux.HandleFunc("/api/dashboard", s.handleDashboard)
+	s.mux.HandleFunc("/api/live-sessions", s.handleLiveSessions)
 	s.mux.HandleFunc("/api/quota", s.handleQuota)
 	s.mux.HandleFunc("/api/sessions/close", s.handleSessionClose)
 	s.mux.HandleFunc("/api/stats/reset", s.handleStatsReset)
@@ -134,7 +139,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", cfg.CORSAllowOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Session-Id, X-AGY-Mode, X-AGY-Cwd, X-AGY-Thinking-Format")
-		w.Header().Set("Access-Control-Expose-Headers", "X-AGY-Session-Id, X-AGY-Cache-Status, X-AGY-Cached-Messages, X-AGY-Mode, X-AGY-Prompt-Chunks")
+		w.Header().Set("Access-Control-Expose-Headers", "X-AGY-Session-Id, X-AGY-Cache-Status, X-AGY-Cached-Messages, X-AGY-Mode, X-AGY-Prompt-Chunks, X-AGY-Routed-Model, X-AGY-Reasoning-Effort")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -344,13 +349,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	cfg := s.getConfig()
 	connected, info, catalog := s.acpClient.Status()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":          "ok",
-		"agy_bin":         s.agyBin,
-		"acp_connected":   connected,
-		"agent":           info,
-		"tier":            catalog.Tier,
-		"default_mode":    cfg.DefaultMode,
-		"thinking_format": cfg.ThinkingFormat,
+		"status":                "ok",
+		"agy_bin":               s.agyBin,
+		"acp_connected":         connected,
+		"agent":                 info,
+		"tier":                  catalog.Tier,
+		"default_mode":          cfg.DefaultMode,
+		"minimal_system_prompt": cfg.MinimalSystemPrompt,
+		"thinking_format":       cfg.ThinkingFormat,
 		"webui_enabled":   cfg.WebUIEnabled,
 		"webui_base_path": cfg.WebUIBasePath,
 		"config_path":     cfg.ConfigFilePath,
@@ -387,11 +393,18 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if baseModels == nil {
 		baseModels = []acp.ConfigOptionEntry{}
 	}
+	exposedModels := catalog.ExposedModels
+	if exposedModels == nil {
+		exposedModels = []acp.BaseModelSpec{}
+	}
 	thoughtLevels := catalog.ThoughtLevelList
 	if thoughtLevels == nil {
 		thoughtLevels = []acp.ConfigOptionEntry{}
 	}
 	defaultModel := cfg.DefaultModel
+	if defaultModel == "" {
+		defaultModel = catalog.DefaultBaseModelID
+	}
 	if defaultModel == "" {
 		defaultModel = catalog.DefaultModelID
 	}
@@ -435,13 +448,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"health": map[string]interface{}{
-			"status":          "ok",
-			"agy_bin":         s.agyBin,
-			"acp_connected":   connected,
-			"agent":           info,
-			"tier":            catalog.Tier,
-			"default_mode":    cfg.DefaultMode,
-			"thinking_format": cfg.ThinkingFormat,
+			"status":                "ok",
+			"agy_bin":               s.agyBin,
+			"acp_connected":         connected,
+			"agent":                 info,
+			"tier":                  catalog.Tier,
+			"default_mode":          cfg.DefaultMode,
+			"minimal_system_prompt": cfg.MinimalSystemPrompt,
+			"thinking_format":       cfg.ThinkingFormat,
 			"config_path":     cfg.ConfigFilePath,
 			"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
 			"started_at":      s.startedAt,
@@ -449,9 +463,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"stats":           dashStats,
 		"model_stats":     dashModelStats,
 		"sessions":        s.sessionMgr.ListSessions(),
+		"live_sessions":   s.liveTracker.ListVisible(),
 		"recent_requests": dashRecent,
 		"models": map[string]interface{}{
 			"default_model":    defaultModel,
+			"exposed_models":   exposedModels,
 			"available_models": availableModels,
 			"base_models":      baseModels,
 			"thought_levels":   thoughtLevels,
@@ -606,8 +622,23 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPut:
 		cur := s.getConfig()
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("read config JSON: %v", err), "invalid_request_error", "invalid_json")
+			return
+		}
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(bodyBytes, &rawFields); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid config JSON: %v", err), "invalid_request_error", "invalid_json")
+			return
+		}
 		updated := cur
-		if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+		// Go's json.Unmarshal merges into an existing non-nil map instead of replacing it.
+		// Reset ModelAliases whenever the payload explicitly includes `model_aliases` so deletions persist.
+		if _, hasAliases := rawFields["model_aliases"]; hasAliases {
+			updated.ModelAliases = map[string]string{}
+		}
+		if err := json.Unmarshal(bodyBytes, &updated); err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid config JSON: %v", err), "invalid_request_error", "invalid_json")
 			return
 		}
@@ -646,6 +677,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		restartRequired := updated.ListenAddr != cur.ListenAddr ||
 			updated.AgyBin != cur.AgyBin ||
 			!equalStringSlices(updated.AgyExtraArgs, cur.AgyExtraArgs) ||
+			updated.MinimalSystemPrompt != cur.MinimalSystemPrompt ||
+			updated.GatewayWorkspaceDir != cur.GatewayWorkspaceDir ||
 			updated.WebUIEnabled != cur.WebUIEnabled ||
 			updated.WebUIBasePath != cur.WebUIBasePath ||
 			updated.SessionStorePath != cur.SessionStorePath
@@ -708,17 +741,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	for _, m := range catalog.AvailableModels {
-		addModel(m.ModelID, "antigravity")
-	}
-
-	var baseNames []string
-	for name := range catalog.BaseModels {
-		baseNames = append(baseNames, name)
-	}
-	sort.Strings(baseNames)
-	for _, name := range baseNames {
-		addModel(name, "antigravity")
+	for _, m := range catalog.ExposedModels {
+		addModel(m.ID, "antigravity")
 	}
 
 	var aliasNames []string
@@ -779,17 +803,28 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mode, resolvedModel := resolveModeAndModel(cfg, r, req.Model)
-	if !config.IsValidMode(mode) {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid mode %q: expected gateway or agent", mode), "invalid_request_error", "invalid_mode")
-		return
-	}
-
 	thinkingFormat := resolveThinkingFormat(cfg, r)
 	if !config.IsValidThinkingFormat(thinkingFormat) {
 		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid thinking format %q", thinkingFormat), "invalid_request_error", "invalid_thinking_format")
 		return
 	}
+
+	reqTimeout := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), reqTimeout)
+	defer cancel()
+
+	catalog, err := s.acpClient.ListModels(ctx)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to query local agy models: %v", err), "api_error", "upstream_error")
+		return
+	}
+
+	routed, routeErr := resolveModelRoute(cfg, r, &req, catalog)
+	if routeErr != nil {
+		writeOpenAIError(w, routeErr.Status, routeErr.Message, "invalid_request_error", routeErr.Code)
+		return
+	}
+	mode := routed.Mode
 
 	cwd, err := cfg.ResolveWorkspace(mode, r.Header.Get("X-AGY-Cwd"))
 	if err != nil {
@@ -797,7 +832,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fp, err := session.SplitAndFingerprint(mode, cwd, &req)
+	fp, err := session.SplitAndFingerprintWithOptions(mode, cwd, &req, cfg.MinimalSystemPrompt)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_messages")
 		return
@@ -805,11 +840,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	explicitKey := resolveExplicitSessionKey(r, &req)
 
-	reqTimeout := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
-	ctx, cancel := context.WithTimeout(r.Context(), reqTimeout)
-	defer cancel()
-
-	turn, err := s.sessionMgr.AcquireAndRoute(ctx, fp, explicitKey, resolvedModel, req.ReasoningEffort)
+	// Pass empty reasoningEffort downstream because routed.UpstreamModelID already encodes
+	// the exact upstream thinking-level variant (or direct non-thinking model).
+	turn, err := s.sessionMgr.AcquireAndRoute(ctx, fp, explicitKey, routed.UpstreamModelID, "")
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to route agy session: %v", err), "api_error", "acp_route_error")
 		return
@@ -826,6 +859,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	responseModel := strings.TrimSpace(req.Model)
 	if responseModel == "" {
+		responseModel = routed.BaseModelID
+	}
+	if responseModel == "" {
 		responseModel = turn.ModelID
 	}
 
@@ -834,12 +870,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-AGY-Cached-Messages", fmt.Sprintf("%d/%d", turn.MatchedCount, turn.TotalCount))
 	w.Header().Set("X-AGY-Mode", mode)
 	w.Header().Set("X-AGY-Prompt-Chunks", fmt.Sprintf("%d", len(promptChunks)))
+	w.Header().Set("X-AGY-Routed-Model", routed.UpstreamModelID)
+	if routed.ResolvedEffort != "" {
+		w.Header().Set("X-AGY-Reasoning-Effort", routed.ResolvedEffort)
+	}
+
+	liveMeta := buildInitialLiveSession(&req, routed, turn, start)
 
 	if req.Stream {
-		s.executeStreaming(ctx, w, cfg, &req, turn, promptChunks, responseModel, thinkingFormat, start)
+		s.executeStreaming(ctx, w, cfg, &req, turn, liveMeta, promptChunks, responseModel, thinkingFormat, start)
 		return
 	}
-	s.executeNonStreaming(ctx, w, turn, promptChunks, responseModel, thinkingFormat, start)
+	s.executeNonStreaming(ctx, w, turn, liveMeta, promptChunks, responseModel, thinkingFormat, start)
 }
 
 func (s *Server) ingestPrefixChunks(ctx context.Context, sessionID string, prefixChunks [][]acp.PromptBlock) error {
@@ -858,6 +900,7 @@ func (s *Server) executeStreaming(
 	cfg config.Config,
 	req *openai.ChatCompletionRequest,
 	turn *session.RoutedTurn,
+	liveMeta LiveSession,
 	promptChunks [][]acp.PromptBlock,
 	responseModel string,
 	thinkingFormat string,
@@ -869,6 +912,12 @@ func (s *Server) executeStreaming(
 		writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by response writer", "server_error", "stream_unsupported")
 		return
 	}
+
+	runID := s.liveTracker.Register(liveMeta)
+	var liveFinish *liveFinishResult
+	defer func() {
+		s.liveTracker.Finish(runID, liveFinish)
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -965,6 +1014,14 @@ func (s *Server) executeStreaming(
 
 	emitDelta(openai.Delta{Role: "assistant"}, nil)
 
+	if err := ctx.Err(); err != nil {
+		elapsed := time.Since(start)
+		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
+		// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
+		s.sessionMgr.AbortTurnWithError(turn, false, true, elapsed, err)
+		return
+	}
+
 	if len(promptChunks) > 1 {
 		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
 			elapsed := time.Since(start)
@@ -1032,6 +1089,7 @@ func (s *Server) executeStreaming(
 			if txt == "" {
 				return
 			}
+			s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
 			switch thinkingFormat {
 			case config.ThinkingReasoningContent:
 				emitDelta(openai.Delta{ReasoningContent: &txt}, nil)
@@ -1048,16 +1106,26 @@ func (s *Server) executeStreaming(
 			if txt == "" {
 				return
 			}
+			s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
 			if toolParser != nil {
 				toolParser.Feed(txt)
 			} else {
 				emitText(txt)
 			}
+		case "usage_update":
+			if u.Used > 0 {
+				turn.ContextUsed = u.Used
+			}
+			if u.Size > 0 {
+				turn.ContextWindowSize = u.Size
+			}
+			s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
 		}
 	})
 
 	if err != nil {
 		elapsed := time.Since(start)
+		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
 		s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, err)
 		errPayload, _ := json.Marshal(openai.ErrorResponse{
 			Error: openai.ErrorDetail{
@@ -1083,6 +1151,7 @@ func (s *Server) executeStreaming(
 	emitDelta(openai.Delta{}, &finishReason)
 
 	elapsed := time.Since(start)
+	liveFinish = &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed}
 	s.sessionMgr.CommitTurnWithUsage(turn, contentBuf.String(), collectedToolCalls, res.Usage, true, finishReason, elapsed)
 
 	includeUsage := cfg.StreamIncludeUsageByDefault
@@ -1106,11 +1175,27 @@ func (s *Server) executeNonStreaming(
 	ctx context.Context,
 	w http.ResponseWriter,
 	turn *session.RoutedTurn,
+	liveMeta LiveSession,
 	promptChunks [][]acp.PromptBlock,
 	responseModel string,
 	thinkingFormat string,
 	start time.Time,
 ) {
+	runID := s.liveTracker.Register(liveMeta)
+	var liveFinish *liveFinishResult
+	defer func() {
+		s.liveTracker.Finish(runID, liveFinish)
+	}()
+
+	if err := ctx.Err(); err != nil {
+		elapsed := time.Since(start)
+		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
+		// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
+		s.sessionMgr.AbortTurnWithError(turn, false, false, elapsed, err)
+		writeOpenAIError(w, http.StatusRequestTimeout, fmt.Sprintf("request canceled before prompt send: %v", err), "invalid_request_error", "request_canceled")
+		return
+	}
+
 	if len(promptChunks) > 1 {
 		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
 			elapsed := time.Since(start)
@@ -1139,6 +1224,7 @@ func (s *Server) executeNonStreaming(
 		switch u.SessionUpdate {
 		case "agent_thought_chunk":
 			if txt := u.ExtractText(); txt != "" {
+				s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
 				thoughtBuf.WriteString(txt)
 			}
 		case "agent_message_chunk":
@@ -1146,16 +1232,26 @@ func (s *Server) executeNonStreaming(
 			if txt == "" {
 				return
 			}
+			s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
 			if toolParser != nil {
 				toolParser.Feed(txt)
 			} else {
 				contentBuf.WriteString(txt)
 			}
+		case "usage_update":
+			if u.Used > 0 {
+				turn.ContextUsed = u.Used
+			}
+			if u.Size > 0 {
+				turn.ContextWindowSize = u.Size
+			}
+			s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
 		}
 	})
 
 	if err != nil {
 		elapsed := time.Since(start)
+		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
 		s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, err)
 		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", err), "api_error", "upstream_error")
 		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
@@ -1170,6 +1266,7 @@ func (s *Server) executeNonStreaming(
 	rawAnswer := contentBuf.String()
 	finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
 	elapsed := time.Since(start)
+	liveFinish = &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed}
 	s.sessionMgr.CommitTurnWithUsage(turn, rawAnswer, collectedToolCalls, res.Usage, false, finishReason, elapsed)
 
 	msg := openai.ResponseMessage{
@@ -1208,32 +1305,6 @@ func (s *Server) executeNonStreaming(
 	writeJSON(w, http.StatusOK, resp)
 	log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false latency=%s",
 		turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
-}
-
-func resolveModeAndModel(cfg config.Config, r *http.Request, requestedModel string) (mode, modelID string) {
-	mode = cfg.DefaultMode
-	trimmed := strings.TrimSpace(requestedModel)
-
-	if strings.HasSuffix(trimmed, ":agent") {
-		mode = config.ModeAgent
-		trimmed = strings.TrimSuffix(trimmed, ":agent")
-	} else if strings.HasSuffix(trimmed, ":gateway") {
-		mode = config.ModeGateway
-		trimmed = strings.TrimSuffix(trimmed, ":gateway")
-	}
-
-	if hdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-AGY-Mode"))); hdr != "" {
-		mode = hdr
-	}
-
-	if trimmed != "" {
-		if aliased, ok := cfg.ModelAliases[trimmed]; ok && aliased != "" {
-			trimmed = aliased
-		}
-	} else {
-		trimmed = cfg.DefaultModel
-	}
-	return mode, trimmed
 }
 
 func resolveThinkingFormat(cfg config.Config, r *http.Request) string {

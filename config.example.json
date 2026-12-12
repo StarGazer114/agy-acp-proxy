@@ -7,14 +7,11 @@
   "webui_require_api_key": true,
   "agy_bin": "",
   "agy_extra_args": [],
+  "minimal_system_prompt": false,
   "default_mode": "gateway",
   "thinking_format": "reasoning_content",
   "default_model": "",
-  "model_aliases": {
-    "gpt-4o": "gemini-4-neon-high",
-    "gpt-4o-mini": "gemini-4-hydrogen-low",
-    "claude-3-5-sonnet": "claude-sonnet-5-5-medium"
-  },
+  "model_aliases": {},
   "stream_include_usage_by_default": true,
   "workspace_dir": "",
   "gateway_workspace_dir": "/tmp/agy-acp-gateway-workspace",
