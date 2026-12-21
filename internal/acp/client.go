@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,11 +28,14 @@ func defaultWorkspaceForProbe() string {
 
 // Client manages a multiplexed JSON-RPC 2.0 stdio connection to a local `agy acp` process.
 type Client struct {
-	binPath    string
-	baseArgs   []string
-	workDir    string
-	isAgyCLI   bool
-	debug      bool
+	binPath      string
+	baseArgs     []string
+	workDir      string
+	isolatedHome string
+	subprocEnv   []string
+	isAgyCLI     bool
+	debug        bool
+	reloadMu     sync.Mutex
 	connMu     sync.Mutex
 	writeMu    sync.Mutex
 	stateMu    sync.RWMutex
@@ -90,6 +94,37 @@ func (c *Client) SetWorkDir(dir string) {
 	c.connMu.Unlock()
 }
 
+// SetIsolatedHome configures the isolated HOME directory and environment passed to `agy` subprocesses.
+func (c *Client) SetIsolatedHome(homeDir string, env []string) {
+	c.connMu.Lock()
+	c.isolatedHome = strings.TrimSpace(homeDir)
+	if len(env) > 0 {
+		c.subprocEnv = append([]string(nil), env...)
+	} else {
+		c.subprocEnv = nil
+	}
+	c.connMu.Unlock()
+}
+
+// IsAuthRequiredError reports whether an ACP RPC error indicates no account is signed in.
+func IsAuthRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "authentication required") || strings.Contains(msg, "(-32000)")
+}
+
+func hasGeminiDirFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--gemini-dir" || a == "--gemini_dir" ||
+			strings.HasPrefix(a, "--gemini-dir=") || strings.HasPrefix(a, "--gemini_dir=") {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) probeWorkspace() string {
 	c.connMu.Lock()
 	dir := c.workDir
@@ -128,9 +163,16 @@ func (c *Client) isAliveLocked() bool {
 }
 
 func (c *Client) startLocked(ctx context.Context) error {
-	cmd := exec.Command(c.binPath, c.baseArgs...)
+	args := append([]string(nil), c.baseArgs...)
+	if c.isAgyCLI && c.isolatedHome != "" && !hasGeminiDirFlag(args) {
+		args = append(args, "--gemini-dir", filepath.Join(c.isolatedHome, ".gemini"))
+	}
+	cmd := exec.Command(c.binPath, args...)
 	if c.workDir != "" {
 		cmd.Dir = c.workDir
+	}
+	if len(c.subprocEnv) > 0 {
+		cmd.Env = append([]string(nil), c.subprocEnv...)
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -153,7 +195,9 @@ func (c *Client) startLocked(ctx context.Context) error {
 	}
 
 	c.cmd = cmd
+	c.writeMu.Lock()
 	c.stdin = stdin
+	c.writeMu.Unlock()
 	c.doneCh = make(chan struct{})
 	c.connected = true
 
@@ -183,12 +227,96 @@ func (c *Client) startLocked(ctx context.Context) error {
 
 func (c *Client) terminateLocked() {
 	c.connected = false
-	if c.stdin != nil {
-		_ = c.stdin.Close()
+	c.writeMu.Lock()
+	stdin := c.stdin
+	c.stdin = nil
+	c.writeMu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
 	}
 	if c.cmd != nil && c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 	}
+}
+
+// Reload terminates the current `agy acp` subprocess, clears cached account/model state,
+// and starts a fresh subprocess so newly switched CLI OAuth credentials take effect immediately.
+func (c *Client) Reload(ctx context.Context) error {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+	return c.reloadLocked(ctx)
+}
+
+// SwitchHome updates the isolated HOME/environment for the `agy acp` subprocess and restarts it.
+func (c *Client) SwitchHome(ctx context.Context, homeDir string, env []string) error {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	c.connMu.Lock()
+	c.isolatedHome = strings.TrimSpace(homeDir)
+	if len(env) > 0 {
+		c.subprocEnv = append([]string(nil), env...)
+	} else {
+		c.subprocEnv = nil
+	}
+	c.connMu.Unlock()
+
+	return c.reloadLocked(ctx)
+}
+
+func (c *Client) reloadLocked(ctx context.Context) error {
+	c.connMu.Lock()
+	if c.closing {
+		c.connMu.Unlock()
+		return fmt.Errorf("acp client is shutting down")
+	}
+	oldCmd := c.cmd
+	oldDoneCh := c.doneCh
+	c.writeMu.Lock()
+	oldStdin := c.stdin
+	c.stdin = nil
+	c.writeMu.Unlock()
+	c.cmd = nil
+	c.doneCh = nil
+	c.connected = false
+	c.connMu.Unlock()
+
+	if oldStdin != nil {
+		_ = oldStdin.Close()
+	}
+
+	if oldCmd != nil && oldCmd.Process != nil && oldDoneCh != nil {
+		select {
+		case <-oldDoneCh:
+		case <-time.After(2 * time.Second):
+			_ = oldCmd.Process.Kill()
+			<-oldDoneCh
+		}
+	}
+
+	c.policyMu.Lock()
+	c.sessionModes = map[string]string{}
+	c.policyMu.Unlock()
+
+	c.stateMu.Lock()
+	c.catalog = ModelCatalog{}
+	c.agentInfo = AgentInfo{}
+	c.supportsFork = false
+	c.stateMu.Unlock()
+
+	c.stderrRingMu.Lock()
+	c.stderrRing = nil
+	c.stderrRingMu.Unlock()
+
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.closing {
+		return fmt.Errorf("acp client is shutting down")
+	}
+	if c.isAliveLocked() {
+		return nil
+	}
+	return c.startLocked(ctx)
 }
 
 // Close terminates the underlying ACP process and fails any pending requests.
@@ -197,11 +325,16 @@ func (c *Client) Close() error {
 	c.closing = true
 	doneCh := c.doneCh
 	cmd := c.cmd
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-	}
+	c.writeMu.Lock()
+	stdin := c.stdin
+	c.stdin = nil
+	c.writeMu.Unlock()
 	c.connected = false
 	c.connMu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 
 	if cmd != nil && cmd.Process != nil && doneCh != nil {
 		select {
@@ -483,9 +616,17 @@ func (c *Client) SetDeletePersistedHook(fn func(ctx context.Context, sessionIDs 
 }
 
 // DeletePersistedSessions permanently deletes the specified gateway-owned conversation IDs
-// from local `agy` CLI storage via `agy conversations clean --yes <id...>`.
-// Only explicitly supplied IDs are passed so user-created CLI conversations are never touched.
+// from the currently configured isolated `agy` storage via `agy conversations clean --yes <id...>`.
 func (c *Client) DeletePersistedSessions(ctx context.Context, sessionIDs []string) error {
+	c.connMu.Lock()
+	env := append([]string(nil), c.subprocEnv...)
+	c.connMu.Unlock()
+	return c.DeletePersistedSessionsWithEnv(ctx, env, sessionIDs)
+}
+
+// DeletePersistedSessionsWithEnv permanently deletes gateway-owned conversation IDs
+// inside a specific isolated account environment.
+func (c *Client) DeletePersistedSessionsWithEnv(ctx context.Context, env []string, sessionIDs []string) error {
 	unique := make([]string, 0, len(sessionIDs))
 	seen := make(map[string]bool, len(sessionIDs))
 	for _, raw := range sessionIDs {
@@ -511,7 +652,7 @@ func (c *Client) DeletePersistedSessions(ctx context.Context, sessionIDs []strin
 	}
 
 	// Fast path: delete all IDs in a single CLI invocation.
-	if err := c.runCleanCommand(ctx, unique); err == nil {
+	if err := c.runCleanCommand(ctx, unique, env); err == nil {
 		return nil
 	} else if len(unique) == 1 {
 		if isConversationNotFoundErr(err) {
@@ -524,7 +665,7 @@ func (c *Client) DeletePersistedSessions(ctx context.Context, sessionIDs []strin
 	// retry individually so every remaining existing conversation is still cleaned up.
 	var firstErr error
 	for _, id := range unique {
-		if err := c.runCleanCommand(ctx, []string{id}); err != nil && !isConversationNotFoundErr(err) {
+		if err := c.runCleanCommand(ctx, []string{id}, env); err != nil && !isConversationNotFoundErr(err) {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -533,11 +674,14 @@ func (c *Client) DeletePersistedSessions(ctx context.Context, sessionIDs []strin
 	return firstErr
 }
 
-func (c *Client) runCleanCommand(ctx context.Context, ids []string) error {
+func (c *Client) runCleanCommand(ctx context.Context, ids []string, env []string) error {
 	args := make([]string, 0, 3+len(ids))
 	args = append(args, "conversations", "clean", "--yes")
 	args = append(args, ids...)
 	cmd := exec.CommandContext(ctx, c.binPath, args...)
+	if len(env) > 0 {
+		cmd.Env = append([]string(nil), env...)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

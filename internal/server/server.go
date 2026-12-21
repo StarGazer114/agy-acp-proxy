@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agy_acp/internal/accounts"
 	"agy_acp/internal/acp"
 	"agy_acp/internal/bridge"
 	"agy_acp/internal/config"
@@ -35,7 +36,9 @@ type Server struct {
 	agyBin       string
 	acpClient    *acp.Client
 	sessionMgr   *session.Manager
+	accountMgr   *accounts.Manager
 	quotaFetcher *quota.Fetcher
+	multiQuota   *quota.MultiFetcher
 	liveTracker  *liveSessionTracker
 	startedAt    time.Time
 	uiHandler    http.Handler
@@ -107,6 +110,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/dashboard", s.handleDashboard)
 	s.mux.HandleFunc("/api/live-sessions", s.handleLiveSessions)
 	s.mux.HandleFunc("/api/quota", s.handleQuota)
+	s.mux.HandleFunc("/api/account/reload", s.handleAccountReload)
+	s.mux.HandleFunc("/api/accounts", s.handleAccountsList)
+	s.mux.HandleFunc("/api/accounts/login/start", s.handleAccountLoginStart)
+	s.mux.HandleFunc("/api/accounts/login/complete", s.handleAccountLoginComplete)
+	s.mux.HandleFunc("/api/accounts/login/cancel", s.handleAccountLoginCancel)
+	s.mux.HandleFunc("/api/accounts/switch", s.handleAccountSwitch)
+	s.mux.HandleFunc("/api/accounts/update", s.handleAccountUpdate)
+	s.mux.HandleFunc("/api/accounts/remove", s.handleAccountRemove)
 	s.mux.HandleFunc("/api/sessions/close", s.handleSessionClose)
 	s.mux.HandleFunc("/api/stats/reset", s.handleStatsReset)
 	s.mux.HandleFunc("/api/config", s.handleConfig)
@@ -348,20 +359,26 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.getConfig()
 	connected, info, catalog := s.acpClient.Status()
+	activeAcctID, activeAcctEmail, isolatedDir, acctsCount, isolated := s.activeAccountSummary()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":                "ok",
 		"agy_bin":               s.agyBin,
 		"acp_connected":         connected,
 		"agent":                 info,
 		"tier":                  catalog.Tier,
+		"isolated":              isolated,
+		"isolated_data_dir":     isolatedDir,
+		"active_account_id":     activeAcctID,
+		"active_account_email":  activeAcctEmail,
+		"accounts_count":        acctsCount,
 		"default_mode":          cfg.DefaultMode,
 		"minimal_system_prompt": cfg.MinimalSystemPrompt,
 		"thinking_format":       cfg.ThinkingFormat,
-		"webui_enabled":   cfg.WebUIEnabled,
-		"webui_base_path": cfg.WebUIBasePath,
-		"config_path":     cfg.ConfigFilePath,
-		"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
-		"stats":           s.sessionMgr.Stats(),
+		"webui_enabled":         cfg.WebUIEnabled,
+		"webui_base_path":       cfg.WebUIBasePath,
+		"config_path":           cfg.ConfigFilePath,
+		"uptime_seconds":        int64(time.Since(s.startedAt).Seconds()),
+		"stats":                 s.sessionMgr.Stats(),
 	})
 }
 
@@ -372,13 +389,20 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.getConfig()
 	connected, info, catalog := s.acpClient.Status()
+	activeAcctID, activeAcctEmail, isolatedDir, acctsCount, isolated := s.activeAccountSummary()
 	var modelWarning string
-	if len(catalog.AvailableModels) == 0 {
+	if isolated && acctsCount == 0 {
+		modelWarning = "尚未登录任何 AGY 账号，请前往「账号」页登录 Google 账号"
+	} else if len(catalog.AvailableModels) == 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		freshCatalog, err := s.acpClient.ListModels(ctx)
 		cancel()
 		if err != nil {
-			modelWarning = err.Error()
+			if acp.IsAuthRequiredError(err) {
+				modelWarning = "当前账号认证已失效，请在「账号」页重新登录"
+			} else {
+				modelWarning = err.Error()
+			}
 		} else {
 			catalog = freshCatalog
 			connected, info, _ = s.acpClient.Status()
@@ -453,12 +477,17 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			"acp_connected":         connected,
 			"agent":                 info,
 			"tier":                  catalog.Tier,
+			"isolated":              isolated,
+			"isolated_data_dir":     isolatedDir,
+			"active_account_id":     activeAcctID,
+			"active_account_email":  activeAcctEmail,
+			"accounts_count":        acctsCount,
 			"default_mode":          cfg.DefaultMode,
 			"minimal_system_prompt": cfg.MinimalSystemPrompt,
 			"thinking_format":       cfg.ThinkingFormat,
-			"config_path":     cfg.ConfigFilePath,
-			"uptime_seconds":  int64(time.Since(s.startedAt).Seconds()),
-			"started_at":      s.startedAt,
+			"config_path":           cfg.ConfigFilePath,
+			"uptime_seconds":        int64(time.Since(s.startedAt).Seconds()),
+			"started_at":            s.startedAt,
 		},
 		"stats":           dashStats,
 		"model_stats":     dashModelStats,
@@ -482,26 +511,116 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
 		return
 	}
-	if s.quotaFetcher == nil {
-		writeJSON(w, http.StatusOK, quota.Snapshot{Available: false, Error: "quota fetcher not initialized", FetchedAt: time.Now().UTC()})
-		return
-	}
 	cfg := s.getConfig()
-	refreshRaw := strings.TrimSpace(r.URL.Query().Get("refresh"))
-	force := refreshRaw == "1" || strings.EqualFold(refreshRaw, "true")
+	force := parseBoolParam(r.URL.Query().Get("refresh"))
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	snap := s.quotaFetcher.Fetch(ctx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, force)
-	if snap.Account.TierName == "" {
-		_, _, cat := s.acpClient.Status()
-		if cat.Tier != nil {
-			snap.Account.TierID = cat.Tier.ID
-			snap.Account.TierName = cat.Tier.Name
+	snap := s.fetchActiveAccountQuota(ctx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, force)
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleAccountReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+
+	var body struct {
+		Force bool `json:"force"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("read request body: %v", err), "invalid_request_error", "invalid_request")
+		return
+	}
+	if strings.TrimSpace(string(raw)) != "" {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err), "invalid_request_error", "invalid_json")
+			return
 		}
 	}
-	writeJSON(w, http.StatusOK, snap)
+
+	if inFlight := s.sessionMgr.InFlightCount(); inFlight > 0 && !body.Force {
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"error": map[string]interface{}{
+				"message": fmt.Sprintf("当前有 %d 个会话正在生成中，强制重载将中断进行中的请求", inFlight),
+				"type":    "conflict_error",
+				"code":    "sessions_in_flight",
+			},
+			"in_flight": inFlight,
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	resetSessions := s.sessionMgr.MarkAllClosedInACP()
+	if s.accountMgr != nil {
+		_, activeHome, activeEnv := s.accountMgr.ActiveEnv()
+		if err := s.acpClient.SwitchHome(ctx, activeHome, activeEnv); err != nil {
+			writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("重载 ACP 进程失败: %v", err), "upstream_error", "acp_reload_failed")
+			return
+		}
+	} else if err := s.acpClient.Reload(ctx); err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("重载 ACP 进程失败: %v", err), "upstream_error", "acp_reload_failed")
+		return
+	}
+
+	var modelWarning string
+	modelsCount := 0
+	if s.accountMgr == nil || s.accountMgr.HasAccounts() {
+		if cat, err := s.acpClient.ListModels(ctx); err != nil {
+			modelWarning = err.Error()
+		} else {
+			modelsCount = len(cat.AvailableModels)
+		}
+	} else {
+		modelWarning = "尚未登录任何 AGY 账号"
+	}
+
+	cfg := s.getConfig()
+	connected, info, cat := s.acpClient.Status()
+
+	var snap *quota.Snapshot
+	var accountEmail string
+	if s.accountMgr != nil {
+		if s.multiQuota != nil {
+			s.multiQuota.InvalidateAll()
+		}
+		qCtx, qCancel := context.WithTimeout(ctx, 15*time.Second)
+		fetched := s.fetchActiveAccountQuota(qCtx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, true)
+		qCancel()
+		accountEmail = fetched.Account.Email
+		snap = &fetched
+	} else if s.quotaFetcher != nil {
+		s.quotaFetcher.InvalidateCache()
+		qCtx, qCancel := context.WithTimeout(ctx, 15*time.Second)
+		fetched := s.quotaFetcher.Fetch(qCtx, time.Duration(cfg.QuotaCacheTTLSeconds)*time.Second, true)
+		qCancel()
+		if fetched.Account.TierName == "" && cat.Tier != nil {
+			fetched.Account.TierID = cat.Tier.ID
+			fetched.Account.TierName = cat.Tier.Name
+		}
+		accountEmail = fetched.Account.Email
+		snap = &fetched
+	}
+
+	log.Printf("[account] reloaded ACP subprocess (email=%s models=%d reset_open_sessions=%d)", accountEmail, modelsCount, resetSessions)
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":                  true,
+		"acp_connected":       connected,
+		"agent":               info,
+		"tier":                cat.Tier,
+		"account_email":       accountEmail,
+		"models_count":        modelsCount,
+		"model_warning":       modelWarning,
+		"reset_open_sessions": resetSessions,
+		"quota":               snap,
+	})
 }
 
 func (s *Server) handleSessionClose(w http.ResponseWriter, r *http.Request) {
@@ -676,6 +795,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 		restartRequired := updated.ListenAddr != cur.ListenAddr ||
 			updated.AgyBin != cur.AgyBin ||
+			updated.IsolatedDataDir != cur.IsolatedDataDir ||
 			!equalStringSlices(updated.AgyExtraArgs, cur.AgyExtraArgs) ||
 			updated.MinimalSystemPrompt != cur.MinimalSystemPrompt ||
 			updated.GatewayWorkspaceDir != cur.GatewayWorkspaceDir ||
@@ -713,12 +833,19 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
 		return
 	}
+	if !s.requireActiveAccount(w) {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	catalog, err := s.acpClient.ListModels(ctx)
 	if err != nil {
+		if acp.IsAuthRequiredError(err) {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "isolated agy account authentication required; sign in via WebUI", "authentication_error", "account_not_logged_in")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to query local agy models: %v", err), "api_error", "upstream_error")
 		return
 	}
@@ -789,6 +916,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed")
 		return
 	}
+	if !s.requireActiveAccount(w) {
+		return
+	}
 
 	start := time.Now()
 	cfg := s.getConfig()
@@ -815,6 +945,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	catalog, err := s.acpClient.ListModels(ctx)
 	if err != nil {
+		if acp.IsAuthRequiredError(err) {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "isolated agy account authentication required; sign in via WebUI", "authentication_error", "account_not_logged_in")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to query local agy models: %v", err), "api_error", "upstream_error")
 		return
 	}

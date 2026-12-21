@@ -7,6 +7,7 @@
   "webui_require_api_key": true,
   "agy_bin": "",
   "agy_extra_args": [],
+  "isolated_data_dir": "./agy-isolated",
   "minimal_system_prompt": false,
   "default_mode": "gateway",
   "thinking_format": "reasoning_content",

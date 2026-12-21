@@ -38,6 +38,11 @@
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
           <span>总览</span>
         </button>
+        <button class="nav-item" data-view="accounts" type="button">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>账号管理</span>
+          <span id="navAccountCount" class="nav-pill">0</span>
+        </button>
         <button class="nav-item" data-view="sessions" type="button">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>
           <span>会话与分支</span>
@@ -208,8 +213,17 @@
                 <h2>AGY 账号额度</h2>
                 <div class="card-actions">
                   <span id="quotaUpdatedAt" class="muted">加载中...</span>
+                  <button id="btnReloadAccount" class="btn btn-secondary btn-xs" type="button" title="重启当前隔离 agy acp 子进程">重载</button>
                   <button id="btnRefreshQuota" class="btn btn-secondary btn-xs" type="button">刷新</button>
                 </div>
+              </div>
+              <div id="quotaQuickSwitchRow" class="quota-switch-row hidden">
+                <select id="quickAccountSelect" class="input input-sm quota-account-select" aria-label="快速切换活跃账号"></select>
+                <button id="btnQuickAddAccount" class="btn btn-secondary btn-xs" type="button">+ 登录</button>
+              </div>
+              <div id="quotaEmptyCTA" class="quota-empty-cta hidden">
+                <p class="muted">当前隔离实例尚未登录任何 Google 账号（宿主 <code>agy</code> CLI 不受影响）。</p>
+                <button id="btnEmptyLoginAccount" class="btn btn-primary btn-sm" type="button">登录第一个 AGY 账号</button>
               </div>
               <div id="quotaAccountMeta" class="quota-meta"></div>
               <div id="quotaAlert" class="alert hidden"></div>
@@ -251,6 +265,26 @@
             </div>
             <div id="recentTurnsList" class="req-list">
               <div class="empty">当前时间范围内暂无请求记录</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 1.5: Isolated Multi-Account Management -->
+        <section id="view-accounts" class="view-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>隔离 AGY 实例与多账号池</h2>
+                <p id="accountsIsolatedInfo" class="muted">独立隔离运行目录，与宿主机 agy CLI 完全隔离互不干扰</p>
+              </div>
+              <div class="card-actions">
+                <button id="btnRefreshAllAccounts" class="btn btn-secondary btn-sm" type="button">刷新全部额度</button>
+                <button id="btnOpenLoginModal" class="btn btn-primary btn-sm" type="button">+ 登录新账号</button>
+              </div>
+            </div>
+            <div id="accountsAlert" class="alert hidden" role="alert"></div>
+            <div id="accountsGrid" class="accounts-grid">
+              <div class="empty">正在加载账号列表...</div>
             </div>
           </div>
         </section>
@@ -360,6 +394,9 @@
                   </label>
                   <label class="form-field">本地 agy 路径 (<code>agy_bin</code> *重启生效)
                     <input id="cfg_agy_bin" class="input mono" type="text" placeholder="留空自动探测">
+                  </label>
+                  <label class="form-field">隔离实例数据目录 (<code>isolated_data_dir</code> *重启生效)
+                    <input id="cfg_isolated_data_dir" class="input mono" type="text" placeholder="./agy-isolated">
                   </label>
                   <label class="form-field">默认模型 (<code>default_model</code>)
                     <input id="cfg_default_model" class="input mono" type="text" list="availableModelsDatalist" placeholder="留空使用 agy 默认">
@@ -527,6 +564,10 @@
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
         <span>总览</span>
       </button>
+      <button class="bottom-nav-item" data-view="accounts" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg>
+        <span>账号</span>
+      </button>
       <button class="bottom-nav-item" data-view="sessions" type="button">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>
         <span>会话</span>
@@ -540,6 +581,60 @@
         <span>设置</span>
       </button>
     </nav>
+  </div>
+
+  <!-- Isolated AGY Google OAuth Login Modal -->
+  <div id="accountLoginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="loginModalTitle">登录 AGY 账号（隔离实例）</h2>
+          <p class="muted">在独立沙盒内完成 Google OAuth 授权，不会影响宿主机 agy 登录状态</p>
+        </div>
+        <button id="btnCloseLoginModal" class="btn btn-secondary btn-xs" type="button" aria-label="关闭">关闭</button>
+      </div>
+      <div id="loginModalAlert" class="alert hidden" role="alert"></div>
+
+      <div id="loginStepLoading" class="login-step-box">
+        <p class="muted">正在隔离沙盒内启动 <code>agy login --no-browser</code> 并生成 Google 授权链接...</p>
+      </div>
+
+      <form id="accountLoginForm" class="login-form hidden" autocomplete="off">
+        <div class="login-step-box">
+          <div class="login-step-title">第 1 步：在浏览器中打开 Google 授权链接</div>
+          <p class="muted">支持在当前设备、局域网电脑或手机浏览器中直接登录，完成后复制页面显示的授权码或完整回调 URL。</p>
+          <div class="login-url-row">
+            <input id="loginAuthUrlInput" class="input mono" type="text" readonly>
+            <button id="btnCopyLoginUrl" class="btn btn-secondary btn-sm" type="button">复制链接</button>
+            <a id="btnOpenLoginUrl" class="btn btn-primary btn-sm" href="#" target="_blank" rel="noopener noreferrer">打开登录页</a>
+          </div>
+        </div>
+
+        <div class="login-step-box">
+          <div class="login-step-title">第 2 步：粘贴授权码或回调 URL</div>
+          <label class="form-field">授权码 / 回调 URL
+            <textarea id="loginCodeInput" class="input mono textarea-sm" rows="2" placeholder="粘贴 Google 回调页面显示的授权码（或 https://antigravity.google/oauth-callback?... 完整链接）" required></textarea>
+          </label>
+          <div class="login-meta-grid">
+            <label class="form-field">账号备注名（可选）
+              <input id="loginLabelInput" class="input" type="text" placeholder="例如：主号 Pro / 备用号 2">
+            </label>
+            <label class="form-field checkbox-row login-activate-check">
+              <input id="loginActivateCheck" type="checkbox" checked>
+              <span>登录成功后立即切换为此账号</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button id="btnRestartLoginFlow" class="btn btn-secondary btn-sm" type="button">重新生成链接</button>
+          <div class="modal-foot-right">
+            <button id="btnCancelLoginModal" class="btn btn-secondary btn-sm" type="button">取消</button>
+            <button id="btnSubmitLoginCode" class="btn btn-primary btn-sm" type="submit">完成登录</button>
+          </div>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Sticky Unsaved Config Bar -->

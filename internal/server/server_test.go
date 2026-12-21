@@ -104,7 +104,7 @@ func TestHelperMockACP(t *testing.T) {
 					var p acp.SessionNewParams
 					_ = json.Unmarshal(msg.Params, &p)
 					sessionCounter++
-					sid := fmt.Sprintf("mock-sess-%d", sessionCounter)
+					sid := fmt.Sprintf("mock-sess-%d-%d", os.Getpid(), sessionCounter)
 					appendLog(mockPromptLog{Method: "session/new", SessionID: sid})
 					writeFrame(map[string]interface{}{
 						"jsonrpc": "2.0",
@@ -2003,4 +2003,91 @@ func postChatRaw(t *testing.T, baseURL string, req openai.ChatCompletionRequest,
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestAccountReloadEndpoint(t *testing.T) {
+	tmpDir := t.TempDir()
+	storePath := filepath.Join(tmpDir, "sessions.json")
+	logPath := filepath.Join(tmpDir, "mock.jsonl")
+
+	srv, client, mgr := newTestServer(t, storePath, logPath)
+	defer client.Close()
+	srv.SetQuotaFetcher(nil)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Run an initial chat turn so an ACP subprocess is running and a session is open in ACP.
+	r1, h1 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(mustJSON("before reload"))},
+		},
+	}, nil)
+	if len(r1.Choices) == 0 || r1.Choices[0].Message.Content == nil || *r1.Choices[0].Message.Content == "" {
+		t.Fatalf("expected assistant reply before reload")
+	}
+	sid1 := h1.Get("X-AGY-Session-Id")
+	if sid1 == "" {
+		t.Fatalf("expected session id header before reload")
+	}
+	if stats := mgr.Stats(); stats.OpenSessions != 1 {
+		t.Fatalf("expected 1 open session before reload, got %d", stats.OpenSessions)
+	}
+
+	// 2. Method guard: GET /api/account/reload returns 405.
+	getResp, err := http.Get(ts.URL + "/api/account/reload")
+	if err != nil {
+		t.Fatalf("GET /api/account/reload failed: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/account/reload, got %d", getResp.StatusCode)
+	}
+
+	// 3. POST /api/account/reload restarts the ACP subprocess and marks open sessions closed.
+	reloadResp, err := http.Post(ts.URL+"/api/account/reload", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/account/reload failed: %v", err)
+	}
+	reloadBody, _ := io.ReadAll(reloadResp.Body)
+	_ = reloadResp.Body.Close()
+	if reloadResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for POST /api/account/reload, got %d: %s", reloadResp.StatusCode, string(reloadBody))
+	}
+
+	var reloadRes struct {
+		OK                bool `json:"ok"`
+		ACPConnected      bool `json:"acp_connected"`
+		ModelsCount       int  `json:"models_count"`
+		ResetOpenSessions int  `json:"reset_open_sessions"`
+	}
+	if err := json.Unmarshal(reloadBody, &reloadRes); err != nil {
+		t.Fatalf("decode reload response: %v (%s)", err, string(reloadBody))
+	}
+	if !reloadRes.OK || !reloadRes.ACPConnected || reloadRes.ModelsCount == 0 {
+		t.Fatalf("unexpected reload response: %+v", reloadRes)
+	}
+	if reloadRes.ResetOpenSessions != 1 {
+		t.Fatalf("expected reset_open_sessions=1, got %d", reloadRes.ResetOpenSessions)
+	}
+	if stats := mgr.Stats(); stats.OpenSessions != 0 {
+		t.Fatalf("expected 0 open sessions immediately after reload, got %d", stats.OpenSessions)
+	}
+
+	// 4. Subsequent turn on the same conversation cleanly resumes (or recreates) on the fresh subprocess.
+	r2, h2 := postChat(t, ts.URL, openai.ChatCompletionRequest{
+		Model: "gemini-4-hydrogen",
+		Messages: []openai.ChatMessage{
+			{Role: "user", Content: json.RawMessage(mustJSON("before reload"))},
+			{Role: "assistant", Content: json.RawMessage(mustJSON(*r1.Choices[0].Message.Content))},
+			{Role: "user", Content: json.RawMessage(mustJSON("after reload"))},
+		},
+	}, nil)
+	if len(r2.Choices) == 0 || r2.Choices[0].Message.Content == nil || !strings.Contains(*r2.Choices[0].Message.Content, "after reload") {
+		t.Fatalf("unexpected reply after reload: %+v", r2)
+	}
+	if status := h2.Get("X-AGY-Cache-Status"); status != "RESUMED" && status != "MISS" {
+		t.Fatalf("expected RESUMED or MISS after subprocess reload, got %q", status)
+	}
 }

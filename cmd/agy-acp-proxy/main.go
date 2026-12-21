@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"agy_acp/internal/accounts"
 	"agy_acp/internal/acp"
 	"agy_acp/internal/config"
 	"agy_acp/internal/server"
@@ -29,6 +30,21 @@ func main() {
 	}
 	log.Printf("using local agy binary: %s", agyBin)
 
+	isolatedDir, err := cfg.ResolveIsolatedDataDir()
+	if err != nil {
+		log.Fatalf("failed to resolve isolated_data_dir: %v", err)
+	}
+	accountMgr, err := accounts.NewManager(isolatedDir, agyBin)
+	if err != nil {
+		log.Fatalf("failed to initialize isolated accounts manager: %v", err)
+	}
+	activeAcct, activeHome, activeEnv := accountMgr.ActiveEnv()
+	if activeAcct != nil {
+		log.Printf("isolated agy instance ready: dir=%s active_account=%s (%s)", isolatedDir, activeAcct.Email, activeAcct.ID)
+	} else {
+		log.Printf("isolated agy instance ready: dir=%s (no account signed in yet; sign in via WebUI)", isolatedDir)
+	}
+
 	extraArgs := cfg.AgyExtraArgs
 	var acpWorkDir string
 	if cfg.MinimalSystemPrompt {
@@ -46,6 +62,7 @@ func main() {
 	}
 
 	acpClient := acp.NewAgyClient(agyBin, extraArgs, cfg.Debug)
+	acpClient.SetIsolatedHome(activeHome, activeEnv)
 	if acpWorkDir != "" {
 		acpClient.SetWorkDir(acpWorkDir)
 	}
@@ -83,11 +100,19 @@ func main() {
 		TailEditContinuity: cfg.RPTailEditContinuity,
 		SystemDriftDelta:   cfg.RPSystemDriftDelta,
 	})
+	if activeAcct != nil {
+		sessionMgr.SetActiveAccount(activeAcct.ID)
+	}
+	sessionMgr.SetAccountEnvResolver(func(accountID string) ([]string, bool) {
+		_, env, ok := accountMgr.AccountEnv(accountID)
+		return env, ok
+	})
 
 	janitorCtx, janitorCancel := context.WithCancel(context.Background())
 	sessionMgr.StartJanitor(janitorCtx, time.Duration(cfg.JanitorIntervalSeconds)*time.Second)
 
 	srv := server.New(cfg, agyBin, acpClient, sessionMgr)
+	srv.SetAccountManager(accountMgr)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -106,6 +131,7 @@ func main() {
 		defer shutCancel()
 
 		_ = httpServer.Shutdown(shutCtx)
+		accountMgr.Close()
 		sessionMgr.Shutdown(shutCtx)
 		_ = acpClient.Close()
 	}()

@@ -165,3 +165,40 @@ func TestParseCLIUsageJSON(t *testing.T) {
 		t.Fatalf("expected epoch reset_time to be normalized to empty, got %q", snap.Groups[1].Buckets[1].ResetTime)
 	}
 }
+
+func TestUnifiedTokenFallbackAndSelection(t *testing.T) {
+	tmpDir := t.TempDir()
+	legacyPath := filepath.Join(tmpDir, "antigravity-oauth-token")
+	unifiedPath := filepath.Join(tmpDir, "antigravity-oauth-token-unified")
+
+	// Only unified exists -> legacy path falls back to unified automatically.
+	writeMockTokenFile(t, unifiedPath, "tok-unified", "ref-unified", time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+
+	if got := resolveDefaultTokenPathInDir(tmpDir); got != unifiedPath {
+		t.Fatalf("expected unified path %q, got %q", unifiedPath, got)
+	}
+
+	f := NewFetcher("http://127.0.0.1:1", legacyPath, nil)
+	tf, expired, err := f.readTokenFile()
+	if err != nil {
+		t.Fatalf("expected fallback read from unified file, got err: %v", err)
+	}
+	if expired || tf.Token.AccessToken != "tok-unified" || tf.Email != "tester@example.com" {
+		t.Fatalf("unexpected token read: expired=%v email=%q", expired, tf.Email)
+	}
+
+	// Both exist -> resolveDefaultTokenPathInDir picks the more recently modified one.
+	oldTime := time.Now().Add(-10 * time.Minute)
+	newTime := time.Now().Add(-1 * time.Minute)
+	writeMockTokenFile(t, legacyPath, "tok-legacy", "ref-legacy", time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	_ = os.Chtimes(unifiedPath, oldTime, oldTime)
+	_ = os.Chtimes(legacyPath, newTime, newTime)
+	if got := resolveDefaultTokenPathInDir(tmpDir); got != legacyPath {
+		t.Fatalf("expected newer legacy path %q, got %q", legacyPath, got)
+	}
+
+	_ = os.Chtimes(unifiedPath, time.Now(), time.Now())
+	if got := resolveDefaultTokenPathInDir(tmpDir); got != unifiedPath {
+		t.Fatalf("expected newer unified path %q, got %q", unifiedPath, got)
+	}
+}

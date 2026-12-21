@@ -110,6 +110,7 @@ type ModelUsageStats struct {
 type TurnLogEntry struct {
 	Timestamp       time.Time   `json:"timestamp"`
 	SessionID       string      `json:"session_id"`
+	AccountID       string      `json:"account_id,omitempty"`
 	ModelID         string      `json:"model_id"`
 	Mode            string      `json:"mode"`
 	CacheStatus     string      `json:"cache_status"`
@@ -125,6 +126,7 @@ type TurnLogEntry struct {
 // SessionRecord stores committed conversation fingerprints and metadata for one ACP session.
 type SessionRecord struct {
 	SessionID       string      `json:"session_id"`
+	AccountID       string      `json:"account_id,omitempty"`
 	ParentSessionID string      `json:"parent_session_id,omitempty"`
 	IsCheckpoint    bool        `json:"is_checkpoint,omitempty"`
 	ExplicitKey     string      `json:"explicit_key,omitempty"`
@@ -220,12 +222,14 @@ type Manager struct {
 	rpCacheOpts         RPCacheOptions
 	debug               bool
 
-	mu            sync.RWMutex
-	sessions      map[string]*SessionRecord
-	explicitIndex map[string]string
-	modelStats    map[string]*ModelUsageStats
-	recentTurns   []TurnLogEntry
-	stats         ManagerStats
+	mu                 sync.RWMutex
+	activeAccountID    string
+	accountEnvResolver func(accountID string) ([]string, bool)
+	sessions           map[string]*SessionRecord
+	explicitIndex      map[string]string
+	modelStats         map[string]*ModelUsageStats
+	recentTurns        []TurnLogEntry
+	stats              ManagerStats
 }
 
 // NewManager creates a session cache manager and loads any persisted session metadata from disk.
@@ -264,6 +268,57 @@ func (m *Manager) SetForkCheckpoints(enabled bool) {
 	m.mu.Lock()
 	m.forkCheckpoints = enabled
 	m.mu.Unlock()
+}
+
+// SetActiveAccount scopes session cache lookups and newly created sessions to accountID.
+func (m *Manager) SetActiveAccount(accountID string) {
+	m.mu.Lock()
+	m.activeAccountID = strings.TrimSpace(accountID)
+	m.mu.Unlock()
+}
+
+// ActiveAccount returns the currently active account ID used for session scoping.
+func (m *Manager) ActiveAccount() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeAccountID
+}
+
+// SetAccountEnvResolver registers a callback returning the isolated env for a given accountID
+// so persisted CLI conversation cleanup always targets the owning account's isolated home.
+func (m *Manager) SetAccountEnvResolver(fn func(accountID string) ([]string, bool)) {
+	m.mu.Lock()
+	m.accountEnvResolver = fn
+	m.mu.Unlock()
+}
+
+// RemoveAccountSessions drops all tracked session records belonging to accountID
+// (used when an isolated account directory is deleted).
+func (m *Manager) RemoveAccountSessions(accountID string) int {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return 0
+	}
+	m.mu.Lock()
+	removed := 0
+	for sid, s := range m.sessions {
+		if s.AccountID == id {
+			delete(m.sessions, sid)
+			if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == sid {
+				delete(m.explicitIndex, s.ExplicitKey)
+			}
+			removed++
+		}
+	}
+	var snap persistedStore
+	if removed > 0 {
+		snap = m.snapshotLocked()
+	}
+	m.mu.Unlock()
+	if removed > 0 {
+		_ = m.saveSnapshot(snap)
+	}
+	return removed
 }
 
 // SetCheckpointDepth configures how many ancestor checkpoints to retain per conversation lineage.
@@ -365,9 +420,10 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 	defer m.mu.Unlock()
 
 	// Priority 1: Exact non-checkpoint prefix match (standard forward continuation).
+	activeAcct := m.activeAccountID
 	if explicitKey != "" {
 		if sid, ok := m.explicitIndex[explicitKey]; ok {
-			if s, exists := m.sessions[sid]; exists && !s.inFlight && !s.IsCheckpoint && matchesPrefix(s, fp) {
+			if s, exists := m.sessions[sid]; exists && !s.inFlight && !s.IsCheckpoint && s.AccountID == activeAcct && matchesPrefix(s, fp) {
 				s.inFlight = true
 				return s, len(s.MsgHashes), matchExact
 			}
@@ -379,7 +435,7 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 	var bestCkpt *SessionRecord
 	bestCkptLen := 0
 	for _, s := range m.sessions {
-		if s.inFlight || !matchesPrefix(s, fp) {
+		if s.inFlight || s.AccountID != activeAcct || !matchesPrefix(s, fp) {
 			continue
 		}
 		l := len(s.MsgHashes)
@@ -406,7 +462,7 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 		var bestDrift *SessionRecord
 		bestDriftLen := 0
 		for _, s := range m.sessions {
-			if s.inFlight || s.IsCheckpoint || !matchesConvPrefix(s, fp) {
+			if s.inFlight || s.IsCheckpoint || s.AccountID != activeAcct || !matchesConvPrefix(s, fp) {
 				continue
 			}
 			l := len(s.ConvHashes)
@@ -426,7 +482,7 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 		var bestRegen *SessionRecord
 		bestRegenLen := 0
 		for _, s := range m.sessions {
-			if s.inFlight || s.IsCheckpoint || !s.OpenInACP || s.inPlaceRegens >= defaultMaxInPlaceRegens {
+			if s.inFlight || s.IsCheckpoint || s.AccountID != activeAcct || !s.OpenInACP || s.inPlaceRegens >= defaultMaxInPlaceRegens {
 				continue
 			}
 			if matchesWarmRegen(s, fp, m.rpCacheOpts.SystemDriftDelta) {
@@ -448,7 +504,7 @@ func (m *Manager) claimCandidate(fp *RequestFingerprint, explicitKey string) (*S
 		var bestTail *SessionRecord
 		bestTailLen := 0
 		for _, s := range m.sessions {
-			if s.inFlight || s.IsCheckpoint || !s.OpenInACP {
+			if s.inFlight || s.IsCheckpoint || s.AccountID != activeAcct || !s.OpenInACP {
 				continue
 			}
 			if matchesTailEdit(s, fp, m.rpCacheOpts.SystemDriftDelta) {
@@ -774,6 +830,7 @@ func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *Sess
 	now := time.Now().UTC()
 	backup := &SessionRecord{
 		SessionID:         res.SessionID,
+		AccountID:         active.AccountID,
 		ParentSessionID:   active.SessionID,
 		IsCheckpoint:      true,
 		ExplicitKey:       active.ExplicitKey,
@@ -818,7 +875,7 @@ func (m *Manager) createSilentBackupCheckpoint(ctx context.Context, active *Sess
 	m.mu.Unlock()
 
 	if len(prunedIDs) > 0 {
-		m.deleteFromCLIAsync(prunedIDs)
+		m.deleteFromCLIAsyncForAccount(active.AccountID, prunedIDs)
 	}
 }
 
@@ -859,6 +916,7 @@ func (m *Manager) activateViaFork(
 
 	child := &SessionRecord{
 		SessionID:         res.SessionID,
+		AccountID:         parent.AccountID,
 		ParentSessionID:   parent.SessionID,
 		ExplicitKey:       childExplicitKey,
 		Mode:              parent.Mode,
@@ -935,7 +993,7 @@ func (m *Manager) releaseAndDeleteStale(s *SessionRecord) {
 	m.mu.Unlock()
 	s.turnMu.Unlock()
 	if removed {
-		m.deleteFromCLIAsync([]string{s.SessionID})
+		m.deleteFromCLIAsyncForAccount(s.AccountID, []string{s.SessionID})
 	}
 }
 
@@ -968,8 +1026,11 @@ func (m *Manager) createFreshTurn(
 	}
 
 	now := time.Now().UTC()
+	m.mu.Lock()
+	activeAcct := m.activeAccountID
 	rec := &SessionRecord{
 		SessionID:    res.SessionID,
+		AccountID:    activeAcct,
 		ExplicitKey:  explicitKey,
 		Mode:         fp.Mode,
 		Cwd:          fp.Cwd,
@@ -983,7 +1044,6 @@ func (m *Manager) createFreshTurn(
 	}
 	rec.turnMu.Lock()
 
-	m.mu.Lock()
 	m.sessions[rec.SessionID] = rec
 	if explicitKey != "" {
 		rec.ExplicitKey = explicitKey
@@ -1100,6 +1160,7 @@ func (m *Manager) CommitTurnWithUsage(
 	m.prependTurnLogLocked(TurnLogEntry{
 		Timestamp:       now,
 		SessionID:       s.SessionID,
+		AccountID:       s.AccountID,
 		ModelID:         turn.ModelID,
 		Mode:            s.Mode,
 		CacheStatus:     turn.CacheStatus,
@@ -1123,7 +1184,7 @@ func (m *Manager) CommitTurnWithUsage(
 		cancel()
 	}
 	if len(toDelete) > 0 {
-		m.deleteFromCLIAsync(toDelete)
+		m.deleteFromCLIAsyncForAccount(s.AccountID, toDelete)
 	}
 
 	if err := m.saveSnapshot(snapshot); err != nil && m.debug {
@@ -1275,6 +1336,7 @@ func (m *Manager) abortTurnInternal(
 		m.prependTurnLogLocked(TurnLogEntry{
 			Timestamp:       now,
 			SessionID:       s.SessionID,
+			AccountID:       s.AccountID,
 			ModelID:         turn.ModelID,
 			Mode:            s.Mode,
 			CacheStatus:     turn.CacheStatus,
@@ -1310,7 +1372,7 @@ func (m *Manager) abortTurnInternal(
 		cancel()
 	}
 	if deleteID != "" {
-		m.deleteFromCLIAsync([]string{deleteID})
+		m.deleteFromCLIAsyncForAccount(s.AccountID, []string{deleteID})
 	}
 	if recordTelemetry {
 		_ = m.saveSnapshot(snapshot)
@@ -1389,7 +1451,7 @@ func (m *Manager) evictIfNeeded(ctx context.Context) error {
 func (m *Manager) runCleanupPass(ctx context.Context) {
 	now := time.Now().UTC()
 	var toClose []*SessionRecord
-	var expiredIDs []string
+	expiredByAcct := map[string][]string{}
 
 	m.mu.Lock()
 	changed := false
@@ -1406,7 +1468,7 @@ func (m *Manager) runCleanupPass(ctx context.Context) {
 				if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == sid {
 					delete(m.explicitIndex, s.ExplicitKey)
 				}
-				expiredIDs = append(expiredIDs, sid)
+				expiredByAcct[s.AccountID] = append(expiredByAcct[s.AccountID], sid)
 				changed = true
 			}
 			continue
@@ -1440,7 +1502,7 @@ func (m *Manager) runCleanupPass(ctx context.Context) {
 			if s.ExplicitKey != "" && m.explicitIndex[s.ExplicitKey] == s.SessionID {
 				delete(m.explicitIndex, s.ExplicitKey)
 			}
-			expiredIDs = append(expiredIDs, s.SessionID)
+			expiredByAcct[s.AccountID] = append(expiredByAcct[s.AccountID], s.SessionID)
 		}
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
@@ -1448,8 +1510,8 @@ func (m *Manager) runCleanupPass(ctx context.Context) {
 		_ = m.saveSnapshot(snap)
 	}
 
-	if len(expiredIDs) > 0 {
-		m.deleteFromCLI(ctx, expiredIDs)
+	for acctID, ids := range expiredByAcct {
+		m.deleteFromCLIForAccount(ctx, acctID, ids)
 	}
 }
 
@@ -1472,6 +1534,7 @@ func (m *Manager) Stats() ManagerStats {
 // SessionInfo is a public diagnostic view of a tracked session.
 type SessionInfo struct {
 	SessionID       string      `json:"session_id"`
+	AccountID       string      `json:"account_id,omitempty"`
 	ParentSessionID string      `json:"parent_session_id,omitempty"`
 	IsCheckpoint    bool        `json:"is_checkpoint,omitempty"`
 	ExplicitKey     string      `json:"explicit_key,omitempty"`
@@ -1500,6 +1563,7 @@ func (m *Manager) ListSessions() []SessionInfo {
 	for _, s := range m.sessions {
 		out = append(out, SessionInfo{
 			SessionID:       s.SessionID,
+			AccountID:       s.AccountID,
 			ParentSessionID: s.ParentSessionID,
 			IsCheckpoint:    s.IsCheckpoint,
 			ExplicitKey:     s.ExplicitKey,
@@ -1666,6 +1730,40 @@ func (m *Manager) ResetStats() {
 	_ = m.saveSnapshot(snap)
 }
 
+// InFlightCount returns the number of sessions currently executing a turn.
+func (m *Manager) InFlightCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.inFlight {
+			n++
+		}
+	}
+	return n
+}
+
+// MarkAllClosedInACP marks every tracked session as no longer open in the ACP subprocess
+// (e.g. after restarting `agy acp` to reload OAuth credentials) so subsequent turns cleanly
+// resume or fall back to fresh sessions.
+func (m *Manager) MarkAllClosedInACP() int {
+	m.mu.Lock()
+	reset := 0
+	for _, s := range m.sessions {
+		if s.OpenInACP {
+			s.OpenInACP = false
+			reset++
+		}
+	}
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+
+	if reset > 0 {
+		_ = m.saveSnapshot(snap)
+	}
+	return reset
+}
+
 // CloseOpenSession closes an active session in the ACP server (`session/close`) to free RAM
 // while preserving its hash chain on disk for future `session/resume`.
 func (m *Manager) CloseOpenSession(ctx context.Context, sessionID string) bool {
@@ -1715,6 +1813,7 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
 		delete(m.explicitIndex, s.ExplicitKey)
 	}
 	needClose := s.OpenInACP
+	acctID := s.AccountID
 	s.OpenInACP = false
 	snap := m.snapshotLocked()
 	m.mu.Unlock()
@@ -1724,7 +1823,7 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
 		_ = m.acpClient.CloseSession(closeCtx, sessionID)
 		cancel()
 	}
-	m.deleteFromCLI(ctx, []string{sessionID})
+	m.deleteFromCLIForAccount(ctx, acctID, []string{sessionID})
 	_ = m.saveSnapshot(snap)
 	return true
 }
@@ -1734,10 +1833,10 @@ func (m *Manager) DeleteSession(ctx context.Context, sessionID string) bool {
 func (m *Manager) ClearAll(ctx context.Context) int {
 	m.mu.Lock()
 	var openIDs []string
-	allIDs := make([]string, 0, len(m.sessions))
+	byAcct := map[string][]string{}
 	count := len(m.sessions)
 	for sid, s := range m.sessions {
-		allIDs = append(allIDs, sid)
+		byAcct[s.AccountID] = append(byAcct[s.AccountID], sid)
 		if s.OpenInACP {
 			openIDs = append(openIDs, sid)
 		}
@@ -1752,34 +1851,62 @@ func (m *Manager) ClearAll(ctx context.Context) int {
 		_ = m.acpClient.CloseSession(closeCtx, sid)
 		cancel()
 	}
-	if len(allIDs) > 0 {
-		m.deleteFromCLI(ctx, allIDs)
+	for acctID, ids := range byAcct {
+		m.deleteFromCLIForAccount(ctx, acctID, ids)
 	}
 	_ = m.saveSnapshot(snap)
 	return count
 }
 
 func (m *Manager) deleteFromCLI(ctx context.Context, sessionIDs []string) {
+	m.deleteFromCLIForAccount(ctx, m.ActiveAccount(), sessionIDs)
+}
+
+func (m *Manager) deleteFromCLIForAccount(ctx context.Context, accountID string, sessionIDs []string) {
 	if m.acpClient == nil || len(sessionIDs) == 0 {
 		return
 	}
+	m.mu.RLock()
+	resolver := m.accountEnvResolver
+	m.mu.RUnlock()
+
 	timeout := 15*time.Second + time.Duration(len(sessionIDs))*2*time.Second
 	if timeout > 2*time.Minute {
 		timeout = 2 * time.Minute
 	}
 	delCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if resolver != nil {
+		if strings.TrimSpace(accountID) == "" {
+			// Legacy host session record; never touch host CLI storage in isolated mode.
+			return
+		}
+		env, ok := resolver(accountID)
+		if !ok {
+			return
+		}
+		if err := m.acpClient.DeletePersistedSessionsWithEnv(delCtx, env, sessionIDs); err != nil && m.debug {
+			log.Printf("[session] warning: failed to delete CLI conversations %v (account=%s): %v", sessionIDs, accountID, err)
+		}
+		return
+	}
+
 	if err := m.acpClient.DeletePersistedSessions(delCtx, sessionIDs); err != nil && m.debug {
 		log.Printf("[session] warning: failed to delete CLI conversations %v: %v", sessionIDs, err)
 	}
 }
 
 func (m *Manager) deleteFromCLIAsync(sessionIDs []string) {
+	m.deleteFromCLIAsyncForAccount(m.ActiveAccount(), sessionIDs)
+}
+
+func (m *Manager) deleteFromCLIAsyncForAccount(accountID string, sessionIDs []string) {
 	if m.acpClient == nil || len(sessionIDs) == 0 {
 		return
 	}
 	copied := append([]string(nil), sessionIDs...)
-	go m.deleteFromCLI(context.Background(), copied)
+	go m.deleteFromCLIForAccount(context.Background(), accountID, copied)
 }
 
 // Shutdown persists all tracked sessions and closes open ACP sessions cleanly.
@@ -1845,13 +1972,15 @@ func (m *Manager) loadStore() error {
 	}
 
 	now := time.Now().UTC()
-	var expiredIDs []string
+	expiredByAcct := map[string][]string{}
+	expiredCount := 0
 	for _, s := range store.Sessions {
 		if s == nil || s.SessionID == "" || len(s.MsgHashes) == 0 {
 			continue
 		}
 		if now.Sub(s.LastUsedAt) > m.persistTTL {
-			expiredIDs = append(expiredIDs, s.SessionID)
+			expiredByAcct[s.AccountID] = append(expiredByAcct[s.AccountID], s.SessionID)
+			expiredCount++
 			continue
 		}
 		s.OpenInACP = false
@@ -1861,8 +1990,10 @@ func (m *Manager) loadStore() error {
 			m.explicitIndex[s.ExplicitKey] = s.SessionID
 		}
 	}
-	if len(expiredIDs) > 0 {
-		m.deleteFromCLIAsync(expiredIDs)
+	if expiredCount > 0 {
+		for acctID, ids := range expiredByAcct {
+			m.deleteFromCLIAsyncForAccount(acctID, ids)
+		}
 		_ = m.saveSnapshot(m.snapshotLocked())
 	}
 	return nil
@@ -1876,6 +2007,7 @@ func (m *Manager) snapshotLocked() persistedStore {
 		}
 		copied := &SessionRecord{
 			SessionID:       s.SessionID,
+			AccountID:       s.AccountID,
 			ParentSessionID: s.ParentSessionID,
 			IsCheckpoint:    s.IsCheckpoint,
 			ExplicitKey:     s.ExplicitKey,

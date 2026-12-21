@@ -1,6 +1,7 @@
 # Local runtime config, secrets, state, and logs
 config.json
 sessions.json
+agy-isolated/
 *.tmp
 *.log
 agy-acp-proxy.service

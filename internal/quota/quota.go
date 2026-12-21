@@ -27,15 +27,41 @@ const (
 )
 
 // DefaultTokenPath returns the local `agy` OAuth token file path, overridable via AGY_OAUTH_TOKEN_PATH.
+// For agy v1.6+, the unified token filename (`antigravity-oauth-token-unified`) is preferred when present.
 func DefaultTokenPath() string {
 	if p := strings.TrimSpace(os.Getenv("AGY_OAUTH_TOKEN_PATH")); p != "" {
 		return p
 	}
+	return resolveDefaultTokenPathInDir(defaultTokenDir())
+}
+
+func defaultTokenDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = "/root"
 	}
-	return filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+func resolveDefaultTokenPathInDir(dir string) string {
+	unified := filepath.Join(dir, "antigravity-oauth-token-unified")
+	legacy := filepath.Join(dir, "antigravity-oauth-token")
+
+	uInfo, uErr := os.Stat(unified)
+	lInfo, lErr := os.Stat(legacy)
+	switch {
+	case uErr == nil && lErr == nil:
+		if !uInfo.ModTime().Before(lInfo.ModTime()) {
+			return unified
+		}
+		return legacy
+	case uErr == nil:
+		return unified
+	case lErr == nil:
+		return legacy
+	default:
+		return unified
+	}
 }
 
 // AccountInfo describes subscription tier and identity metadata without exposing raw OAuth tokens.
@@ -115,16 +141,45 @@ type Snapshot struct {
 
 // Fetcher reads the local `agy` OAuth token and queries Cloud Code v1internal endpoints with TTL caching.
 type Fetcher struct {
-	endpoint   string
-	tokenPath  string
-	agyBin     string
-	userAgent  string
-	httpClient *http.Client
-	refreshFn  func(context.Context) error
+	endpoint    string
+	tokenPath   string
+	isolatedDir string
+	dynamicPath bool
+	agyBin      string
+	subprocEnv  []string
+	userAgent   string
+	httpClient  *http.Client
+	refreshFn   func(context.Context) error
 
 	mu       sync.Mutex
 	cached   *Snapshot
 	cachedAt time.Time
+}
+
+// SetIsolatedEnv binds this Fetcher strictly to an isolated account HOME directory
+// so neither token reads nor `agy usage --json` ever touch the host environment.
+func (f *Fetcher) SetIsolatedEnv(homeDir string, env []string) {
+	dir := filepath.Join(strings.TrimSpace(homeDir), ".gemini", "antigravity-cli")
+	f.mu.Lock()
+	f.isolatedDir = dir
+	f.tokenPath = resolveDefaultTokenPathInDir(dir)
+	f.dynamicPath = false
+	if len(env) > 0 {
+		f.subprocEnv = append([]string(nil), env...)
+	} else {
+		f.subprocEnv = nil
+	}
+	f.cached = nil
+	f.cachedAt = time.Time{}
+	f.mu.Unlock()
+}
+
+// InvalidateCache clears the cached quota snapshot so the next Fetch reads fresh data.
+func (f *Fetcher) InvalidateCache() {
+	f.mu.Lock()
+	f.cached = nil
+	f.cachedAt = time.Time{}
+	f.mu.Unlock()
 }
 
 // SetAgyBinary configures the local `agy` executable so quota queries can use `agy usage --json`
@@ -142,13 +197,16 @@ func NewFetcher(endpoint, tokenPath string, refreshFn func(context.Context) erro
 		ep = DefaultEndpoint
 	}
 	tp := strings.TrimSpace(tokenPath)
+	dynamic := false
 	if tp == "" {
 		tp = DefaultTokenPath()
+		dynamic = strings.TrimSpace(os.Getenv("AGY_OAUTH_TOKEN_PATH")) == ""
 	}
 	return &Fetcher{
-		endpoint:  ep,
-		tokenPath: tp,
-		userAgent: DefaultUserAgent,
+		endpoint:    ep,
+		tokenPath:   tp,
+		dynamicPath: dynamic,
+		userAgent:   DefaultUserAgent,
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -200,8 +258,41 @@ func (f *Fetcher) Fetch(ctx context.Context, ttl time.Duration, forceRefresh boo
 	return snap
 }
 
+func (f *Fetcher) activeTokenPath() string {
+	f.mu.Lock()
+	isoDir := f.isolatedDir
+	dyn := f.dynamicPath
+	tp := f.tokenPath
+	f.mu.Unlock()
+
+	if isoDir != "" {
+		return resolveDefaultTokenPathInDir(isoDir)
+	}
+	if dyn {
+		return DefaultTokenPath()
+	}
+	if _, err := os.Stat(tp); err == nil {
+		return tp
+	}
+	base := filepath.Base(tp)
+	dir := filepath.Dir(tp)
+	if base == "antigravity-oauth-token" {
+		alt := filepath.Join(dir, "antigravity-oauth-token-unified")
+		if _, err := os.Stat(alt); err == nil {
+			return alt
+		}
+	} else if base == "antigravity-oauth-token-unified" {
+		alt := filepath.Join(dir, "antigravity-oauth-token")
+		if _, err := os.Stat(alt); err == nil {
+			return alt
+		}
+	}
+	return tp
+}
+
 func (f *Fetcher) readTokenFile() (*localTokenFile, bool, error) {
-	raw, err := os.ReadFile(f.tokenPath)
+	path := f.activeTokenPath()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -261,7 +352,7 @@ func (f *Fetcher) fetchLive(ctx context.Context, ttlSec int) Snapshot {
 
 	tf, expired, err := f.readTokenFile()
 	if err != nil {
-		snap.Error = fmt.Sprintf("无法读取 agy 认证凭证 (%s): %v", filepath.Base(f.tokenPath), err)
+		snap.Error = fmt.Sprintf("无法读取 agy 认证凭证 (%s): %v", filepath.Base(f.activeTokenPath()), err)
 		return snap
 	}
 
@@ -427,6 +518,11 @@ type agyUsageCLIOutput struct {
 
 func (f *Fetcher) fetchViaCLI(ctx context.Context, agyBin string, ttlSec int) (Snapshot, error) {
 	cmd := exec.CommandContext(ctx, agyBin, "usage", "--json")
+	f.mu.Lock()
+	if len(f.subprocEnv) > 0 {
+		cmd.Env = append([]string(nil), f.subprocEnv...)
+	}
+	f.mu.Unlock()
 	out, err := cmd.Output()
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("agy usage --json failed: %w", err)

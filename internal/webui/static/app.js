@@ -5,6 +5,7 @@
   const THEME_KEY = "agy_acp_theme";
   const VIEW_TITLES = {
     overview: "总览",
+    accounts: "账号管理",
     sessions: "会话与分支",
     models: "模型与接入",
     settings: "设置与安全",
@@ -12,6 +13,9 @@
 
   let timerId = null;
   let lastDashboard = null;
+  let lastAccountsData = null;
+  let accountsLoaded = false;
+  let activeLoginFlowId = "";
   let configLoaded = false;
   let savedConfigSnapshot = "";
   let apiKeyConfigured = true;
@@ -160,7 +164,11 @@
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const msg = (data.error && data.error.message) || data.message || `HTTP ${resp.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.code = data.error && data.error.code;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -202,6 +210,9 @@
       p.classList.toggle("active", p.id === "view-" + view);
     });
     if ($("pageTitle")) $("pageTitle").textContent = VIEW_TITLES[view] || "总览";
+    if (view === "accounts") {
+      refreshAccounts(true, !accountsLoaded);
+    }
     if (view === "settings" && !configLoaded) {
       loadConfig();
     }
@@ -408,6 +419,401 @@
     }
   }
 
+  async function reloadAccount(force) {
+    const btn = $("btnReloadAccount");
+    const refreshBtn = $("btnRefreshQuota");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "重载中...";
+    }
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const data = await apiFetch("/api/account/reload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: Boolean(force) }),
+      });
+      if (data.quota) {
+        renderQuota(data.quota);
+      } else {
+        await refreshQuota(true);
+      }
+      refreshDashboard();
+      const email = (data.account_email || (data.quota && data.quota.account && data.quota.account.email) || "").trim();
+      const msg = email ? `账号已重载 (${email})` : "账号已重载，ACP 进程已重连";
+      showToast(msg, false);
+    } catch (err) {
+      if (err && err.status === 409 && err.code === "sessions_in_flight" && !force) {
+        const count = (err.data && err.data.in_flight) || 1;
+        if (confirm(`当前有 ${count} 个会话正在生成中，强制重载账号将中断这些请求。\n\n确认要立即强制重载吗？`)) {
+          return await reloadAccount(true);
+        }
+        return;
+      }
+      const qAlert = $("quotaAlert");
+      if (qAlert) {
+        qAlert.textContent = "重载账号失败: " + err.message;
+        qAlert.classList.remove("hidden");
+      }
+      showToast("重载账号失败: " + err.message, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "重载";
+      }
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  // ---------- Isolated Multi-Account Management ----------
+  function buildFourQuotaRows(data) {
+    const groups = (data && data.groups) || [];
+    const pools = (data && data.pools) || [];
+    const gemW = findGroupBucket(groups, "gemini", "weekly");
+    const gem5 = findGroupBucket(groups, "gemini", "5h");
+    const gemP = findPool(pools, "gemini");
+    const claW = findGroupBucket(groups, "claude", "weekly");
+    const cla5 = findGroupBucket(groups, "claude", "5h");
+    const claP = findPool(pools, "claude");
+
+    return [
+      gemW ? { label: "Gemini 周额度", short: "Gem 周", ok: true, pct: Number(gemW.remaining_percent || 0), reset: gemW.reset_time || "" } : { label: "Gemini 周额度", short: "Gem 周", ok: false },
+      gem5 ? { label: "Gemini 5h 额度", short: "Gem 5h", ok: true, pct: Number(gem5.remaining_percent || 0), reset: gem5.reset_time || (gemP && gemP.reset_time) || "" }
+        : gemP ? { label: "Gemini 5h 额度", short: "Gem 5h", ok: true, pct: Number(gemP.remaining_percent || 0), reset: gemP.reset_time || "" }
+        : { label: "Gemini 5h 额度", short: "Gem 5h", ok: false },
+      claW ? { label: "Claude 周额度", short: "Cla 周", ok: true, pct: Number(claW.remaining_percent || 0), reset: claW.reset_time || "" } : { label: "Claude 周额度", short: "Cla 周", ok: false },
+      cla5 ? { label: "Claude 5h 额度", short: "Cla 5h", ok: true, pct: Number(cla5.remaining_percent || 0), reset: cla5.reset_time || (claP && claP.reset_time) || "" }
+        : claP ? { label: "Claude 5h 额度", short: "Cla 5h", ok: true, pct: Number(claP.remaining_percent || 0), reset: claP.reset_time || "" }
+        : { label: "Claude 5h 额度", short: "Cla 5h", ok: false },
+    ];
+  }
+
+  async function refreshAccounts(withQuota, forceRefresh) {
+    const btn = $("btnRefreshAllAccounts");
+    if (forceRefresh && btn) {
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+    }
+    try {
+      const params = [];
+      if (withQuota) params.push("with_quota=1");
+      if (forceRefresh) params.push("refresh=1");
+      const qs = params.length ? "?" + params.join("&") : "";
+      const data = await apiFetch("/api/accounts" + qs);
+      lastAccountsData = data;
+      accountsLoaded = true;
+      renderAccountsState(data);
+      if (forceRefresh) showToast("已刷新全部账号额度");
+    } catch (err) {
+      if (err && err.status === 501) return;
+      const alertEl = $("accountsAlert");
+      if (alertEl) {
+        alertEl.textContent = "加载账号列表失败: " + err.message;
+        alertEl.classList.remove("hidden");
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "刷新全部额度";
+      }
+    }
+  }
+
+  function renderAccountsState(data) {
+    const accounts = (data && data.accounts) || [];
+    const activeId = (data && data.active_account_id) || "";
+    const isoDir = (data && data.isolated_data_dir) || "";
+
+    if ($("navAccountCount")) $("navAccountCount").textContent = String(accounts.length);
+    if ($("accountsIsolatedInfo") && isoDir) {
+      $("accountsIsolatedInfo").textContent = `独立隔离运行目录: ${isoDir}（完全不读写宿主机 ~/.gemini）`;
+    }
+    if ($("accountsAlert")) $("accountsAlert").classList.add("hidden");
+
+    // Overview quick switcher & empty CTA
+    const switchRow = $("quotaQuickSwitchRow");
+    const quickSel = $("quickAccountSelect");
+    const emptyCTA = $("quotaEmptyCTA");
+    if (accounts.length > 0) {
+      if (emptyCTA) emptyCTA.classList.add("hidden");
+      if (switchRow && quickSel) {
+        switchRow.classList.remove("hidden");
+        quickSel.innerHTML = accounts.map((a) => {
+          const title = a.label ? `${a.label} (${a.email})` : a.email;
+          const tier = a.tier_name ? ` · ${a.tier_name}` : "";
+          return `<option value="${esc(a.id)}" ${a.id === activeId ? "selected" : ""}>${esc(title + tier)}</option>`;
+        }).join("");
+      }
+    } else {
+      if (switchRow) switchRow.classList.add("hidden");
+      if (emptyCTA) emptyCTA.classList.remove("hidden");
+    }
+
+    // Accounts management grid
+    const grid = $("accountsGrid");
+    if (!grid) return;
+    if (!accounts.length) {
+      grid.innerHTML = `
+        <div class="accounts-empty">
+          <strong>当前隔离实例尚未登录任何 Google 账号</strong>
+          <p class="muted">点击下方按钮通过官方 Google OAuth 登录。每个账号拥有独立隔离目录，支持多账号一键切换且绝不影响宿主机 <code>agy</code> CLI。</p>
+          <button class="btn btn-primary btn-sm" type="button" data-open-login-modal="1">+ 登录第一个 AGY 账号</button>
+        </div>`;
+      return;
+    }
+
+    grid.innerHTML = accounts.map((a) => {
+      const isActive = Boolean(a.active || a.id === activeId);
+      const q = a.quota || null;
+      const rows = q ? buildFourQuotaRows(q) : null;
+      const badges = [];
+      if (isActive) badges.push('<span class="badge badge-ok">当前使用中</span>');
+      if (a.tier_name) badges.push(`<span class="badge badge-purple">${esc(a.tier_name)}</span>`);
+      if (q && q.account && q.account.token_expired) badges.push('<span class="badge badge-warn">Token 待续期</span>');
+
+      let quotaHTML = '<div class="muted" style="font-size:12px;">点击「刷新全部额度」查看各模型额度</div>';
+      if (q && q.error && !q.available) {
+        quotaHTML = `<div class="muted" style="font-size:12px;color:var(--red);">${esc(q.error)}</div>`;
+      } else if (rows) {
+        quotaHTML = `<div class="account-quota-mini">${rows.map((r) => {
+          const pct = r.ok ? Math.max(0, Math.min(100, r.pct)) : 0;
+          const cls = r.ok ? quotaColorClass(pct) : "q-na";
+          const resetTxt = r.ok ? (r.reset ? fmtResetCountdown(r.reset) : "满额") : "未下发";
+          return `<div class="account-quota-row">
+            <div class="account-quota-top">
+              <span>${esc(r.short)}</span>
+              <span><span class="quota-row-reset" style="margin-right:6px;">${esc(resetTxt)}</span><strong class="mono ${cls}">${r.ok ? pct.toFixed(1) + "%" : "--"}</strong></span>
+            </div>
+            <div class="quota-track"><div class="quota-fill ${cls}" style="width:${pct}%"></div></div>
+          </div>`;
+        }).join("")}</div>`;
+      }
+
+      const lastUsed = a.last_used_at ? `最近使用 ${fmtShortTime(a.last_used_at)}` : `添加于 ${fmtShortTime(a.created_at)}`;
+      return `
+        <div class="account-card ${isActive ? "active" : ""}">
+          <div class="account-card-head">
+            <div class="account-identity">
+              <div class="account-email">${esc(a.email || a.id)}</div>
+              ${a.label ? `<div class="account-label">${esc(a.label)}</div>` : ""}
+              <div class="account-badges">${badges.join("")}</div>
+            </div>
+            <span class="muted mono" style="font-size:11px;">${esc(a.id)}</span>
+          </div>
+          ${quotaHTML}
+          <div class="account-card-foot">
+            <span class="muted" style="font-size:11px;">${esc(lastUsed)}</span>
+            <div class="account-card-actions">
+              ${isActive
+                ? `<button class="btn btn-secondary btn-xs" type="button" data-reload-active-acct="1">重载 ACP</button>`
+                : `<button class="btn btn-primary btn-xs" type="button" data-switch-acct="${esc(a.id)}">切换使用</button>`}
+              <button class="btn btn-secondary btn-xs" type="button" data-relogin-acct="${esc(a.label || "")}">重新登录</button>
+              <button class="btn btn-secondary btn-xs" type="button" data-label-acct="${esc(a.id)}" data-cur-label="${esc(a.label || "")}">备注</button>
+              <button class="btn btn-danger-outline btn-xs" type="button" data-remove-acct="${esc(a.id)}" data-acct-email="${esc(a.email || a.id)}">删除</button>
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function switchAccount(accountId, force) {
+    if (!accountId) return;
+    try {
+      showToast("正在切换账号并重启隔离 ACP...");
+      const res = await apiFetch("/api/accounts/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, force: Boolean(force) }),
+      });
+      if (res.quota) renderQuota(res.quota);
+      await refreshAccounts(true, false);
+      refreshDashboard();
+      const email = (res.account && res.account.email) || accountId;
+      showToast(`已切换至账号 ${email}`);
+    } catch (err) {
+      if (err && err.status === 409 && err.code === "sessions_in_flight" && !force) {
+        const count = (err.data && err.data.in_flight) || 1;
+        if (confirm(`当前有 ${count} 个会话正在生成中，强制切换账号将中断这些请求。\n\n确认要立即切换吗？`)) {
+          return await switchAccount(accountId, true);
+        }
+        if (lastAccountsData) renderAccountsState(lastAccountsData);
+        return;
+      }
+      showToast("切换账号失败: " + err.message, true);
+      if (lastAccountsData) renderAccountsState(lastAccountsData);
+    }
+  }
+
+  async function removeAccount(accountId, email, force) {
+    if (!force) {
+      if (!confirm(`确认永久删除隔离账号 ${email}？\n\n这会清除该账号在隔离目录内的凭证与缓存会话，不会影响宿主机 agy CLI。`)) return;
+    }
+    try {
+      const res = await apiFetch("/api/accounts/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, force: Boolean(force) }),
+      });
+      if (res.quota) {
+        renderQuota(res.quota);
+      } else {
+        refreshQuota(true);
+      }
+      await refreshAccounts(true, false);
+      refreshDashboard();
+      showToast(`已删除账号 ${email}`);
+    } catch (err) {
+      if (err && err.status === 409 && err.code === "sessions_in_flight" && !force) {
+        const count = (err.data && err.data.in_flight) || 1;
+        if (confirm(`当前有 ${count} 个会话正在该账号下生成中，强制删除将中断请求。\n\n确认强制删除吗？`)) {
+          return await removeAccount(accountId, email, true);
+        }
+        return;
+      }
+      showToast("删除账号失败: " + err.message, true);
+    }
+  }
+
+  async function editAccountLabel(accountId, curLabel) {
+    const next = prompt("输入账号备注名（留空清除备注）：", curLabel || "");
+    if (next === null) return;
+    try {
+      await apiFetch("/api/accounts/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, label: next.trim() }),
+      });
+      showToast("备注已更新");
+      refreshAccounts(true, false);
+    } catch (err) {
+      showToast("更新备注失败: " + err.message, true);
+    }
+  }
+
+  // ---------- WebUI OAuth Login Modal ----------
+  async function cancelActiveLoginFlow() {
+    if (!activeLoginFlowId) return;
+    const fid = activeLoginFlowId;
+    activeLoginFlowId = "";
+    try {
+      await apiFetch("/api/accounts/login/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ flow_id: fid }),
+      });
+    } catch (_) {}
+  }
+
+  async function startLoginFlowInModal() {
+    await cancelActiveLoginFlow();
+    const loadingEl = $("loginStepLoading");
+    const formEl = $("accountLoginForm");
+    const alertEl = $("loginModalAlert");
+    if (alertEl) alertEl.classList.add("hidden");
+    if (loadingEl) loadingEl.classList.remove("hidden");
+    if (formEl) formEl.classList.add("hidden");
+
+    try {
+      const info = await apiFetch("/api/accounts/login/start", { method: "POST" });
+      activeLoginFlowId = info.flow_id || "";
+      if ($("loginAuthUrlInput")) $("loginAuthUrlInput").value = info.auth_url || "";
+      if ($("btnOpenLoginUrl")) $("btnOpenLoginUrl").href = info.auth_url || "#";
+      if ($("loginCodeInput")) $("loginCodeInput").value = "";
+      if (loadingEl) loadingEl.classList.add("hidden");
+      if (formEl) formEl.classList.remove("hidden");
+    } catch (err) {
+      if (loadingEl) loadingEl.classList.add("hidden");
+      if (alertEl) {
+        alertEl.textContent = "无法启动登录流程: " + err.message;
+        alertEl.classList.remove("hidden");
+      }
+    }
+  }
+
+  function openLoginModal(presetLabel) {
+    const modal = $("accountLoginModal");
+    if (!modal) return;
+    if ($("loginLabelInput")) $("loginLabelInput").value = presetLabel || "";
+    if ($("loginActivateCheck")) $("loginActivateCheck").checked = true;
+    modal.classList.remove("hidden");
+    startLoginFlowInModal();
+  }
+
+  async function closeLoginModal() {
+    const modal = $("accountLoginModal");
+    if (modal) modal.classList.add("hidden");
+    await cancelActiveLoginFlow();
+  }
+
+  async function submitLoginCode(e) {
+    e.preventDefault();
+    const code = ($("loginCodeInput").value || "").trim();
+    const label = ($("loginLabelInput").value || "").trim();
+    const activate = Boolean($("loginActivateCheck").checked);
+    const alertEl = $("loginModalAlert");
+    const submitBtn = $("btnSubmitLoginCode");
+    if (!activeLoginFlowId) {
+      if (alertEl) {
+        alertEl.textContent = "登录会话已失效，请点击「重新生成链接」";
+        alertEl.classList.remove("hidden");
+      }
+      return;
+    }
+    if (!code) {
+      if (alertEl) {
+        alertEl.textContent = "请先粘贴授权码或完整回调 URL";
+        alertEl.classList.remove("hidden");
+      }
+      return;
+    }
+
+    if (alertEl) alertEl.classList.add("hidden");
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "验证中...";
+    }
+    try {
+      const res = await apiFetch("/api/accounts/login/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          flow_id: activeLoginFlowId,
+          code_or_url: code,
+          label,
+          activate,
+        }),
+      });
+      activeLoginFlowId = "";
+      const modal = $("accountLoginModal");
+      if (modal) modal.classList.add("hidden");
+      if (res.quota && res.activated) {
+        renderQuota(res.quota);
+      } else {
+        refreshQuota(true);
+      }
+      await refreshAccounts(true, false);
+      refreshDashboard();
+      const email = (res.account && res.account.email) || "";
+      if (res.warning) {
+        showToast(res.warning, true);
+      } else {
+        showToast(res.is_new ? `新账号已登录 (${email})` : `账号凭证已刷新 (${email})`);
+      }
+    } catch (err) {
+      if (alertEl) {
+        alertEl.textContent = "登录失败: " + err.message;
+        alertEl.classList.remove("hidden");
+      }
+      // The flow process exited on error; clear flow ID so user can regenerate.
+      activeLoginFlowId = "";
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "完成登录";
+      }
+    }
+  }
+
   function findGroupBucket(groups, family, windowKey) {
     for (const g of groups || []) {
       const gName = (g.display_name || "").toLowerCase();
@@ -539,7 +945,14 @@
 
     const agentTxt = health.agent && health.agent.name ? `${health.agent.name} ${health.agent.version || ""}` : "等待连接";
     const minimalTxt = health.minimal_system_prompt ? " · 极简提示词" : "";
-    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}${minimalTxt}`;
+    const acctTxt = health.isolated
+      ? (health.active_account_email ? ` · 隔离账号 ${health.active_account_email}` : " · 隔离实例(未登录)")
+      : "";
+    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}${minimalTxt}${acctTxt}`;
+
+    if ($("navAccountCount") && typeof health.accounts_count === "number") {
+      $("navAccountCount").textContent = String(health.accounts_count);
+    }
 
     const exposedList = (models.exposed_models && models.exposed_models.length) ? models.exposed_models : (models.available_models || []);
     $("navSessCount").textContent = String(sessions.length);
@@ -1243,6 +1656,7 @@
     $("cfg_webui_require_api_key").checked = cfg.webui_require_api_key !== false;
     $("cfg_debug").checked = Boolean(cfg.debug);
     $("cfg_agy_bin").value = cfg.agy_bin || "";
+    if ($("cfg_isolated_data_dir")) $("cfg_isolated_data_dir").value = cfg.isolated_data_dir || "./agy-isolated";
     $("cfg_agy_extra_args").value = (cfg.agy_extra_args || []).join("\n");
     $("cfg_minimal_system_prompt").checked = Boolean(cfg.minimal_system_prompt);
     $("cfg_default_mode").value = cfg.default_mode || "gateway";
@@ -1283,6 +1697,7 @@
       webui_base_path: $("cfg_webui_base_path").value.trim() || "/ui",
       webui_require_api_key: $("cfg_webui_require_api_key").checked,
       agy_bin: $("cfg_agy_bin").value.trim(),
+      isolated_data_dir: $("cfg_isolated_data_dir") ? $("cfg_isolated_data_dir").value.trim() : "./agy-isolated",
       agy_extra_args: extraArgs,
       minimal_system_prompt: $("cfg_minimal_system_prompt").checked,
       default_mode: $("cfg_default_mode").value,
@@ -1405,8 +1820,42 @@
   });
 
   $("refreshInterval").addEventListener("change", setupAutoRefresh);
-  $("btnRefresh").addEventListener("click", () => { refreshDashboard(); refreshQuota(false); });
+  $("btnRefresh").addEventListener("click", () => { refreshDashboard(); refreshQuota(false); refreshAccounts(false, false); });
+  $("btnReloadAccount").addEventListener("click", () => reloadAccount(false));
   $("btnRefreshQuota").addEventListener("click", () => refreshQuota(true));
+
+  if ($("btnOpenLoginModal")) $("btnOpenLoginModal").addEventListener("click", () => openLoginModal(""));
+  if ($("btnQuickAddAccount")) $("btnQuickAddAccount").addEventListener("click", () => openLoginModal(""));
+  if ($("btnEmptyLoginAccount")) $("btnEmptyLoginAccount").addEventListener("click", () => openLoginModal(""));
+  if ($("btnRefreshAllAccounts")) $("btnRefreshAllAccounts").addEventListener("click", () => refreshAccounts(true, true));
+  if ($("quickAccountSelect")) {
+    $("quickAccountSelect").addEventListener("change", (e) => {
+      const targetId = e.target.value;
+      if (targetId && (!lastAccountsData || targetId !== lastAccountsData.active_account_id)) {
+        switchAccount(targetId, false);
+      }
+    });
+  }
+  if ($("btnCloseLoginModal")) $("btnCloseLoginModal").addEventListener("click", closeLoginModal);
+  if ($("btnCancelLoginModal")) $("btnCancelLoginModal").addEventListener("click", closeLoginModal);
+  if ($("btnRestartLoginFlow")) $("btnRestartLoginFlow").addEventListener("click", startLoginFlowInModal);
+  if ($("btnCopyLoginUrl")) {
+    $("btnCopyLoginUrl").addEventListener("click", () => {
+      const u = $("loginAuthUrlInput") ? $("loginAuthUrlInput").value : "";
+      if (u) copyText(u);
+    });
+  }
+  if ($("accountLoginForm")) $("accountLoginForm").addEventListener("submit", submitLoginCode);
+  if ($("accountLoginModal")) {
+    $("accountLoginModal").addEventListener("click", (e) => {
+      if (e.target === $("accountLoginModal")) closeLoginModal();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("accountLoginModal") && !$("accountLoginModal").classList.contains("hidden")) {
+      closeLoginModal();
+    }
+  });
 
   // Time filter
   const closeFilter = () => { if ($("timeFilterCollapse")) $("timeFilterCollapse").open = false; };
@@ -1482,8 +1931,21 @@
   $("btnDiscardConfig").addEventListener("click", loadConfig);
   $("apiKeyForm").addEventListener("submit", submitChangeApiKey);
 
-  // Delegated copy / close / delete
+  // Delegated copy / close / delete / account actions
   document.body.addEventListener("click", async (e) => {
+    const openLogin = e.target.getAttribute("data-open-login-modal");
+    if (openLogin) { openLoginModal(""); return; }
+    const switchId = e.target.getAttribute("data-switch-acct");
+    if (switchId) { switchAccount(switchId, false); return; }
+    const reloadActive = e.target.getAttribute("data-reload-active-acct");
+    if (reloadActive) { reloadAccount(false); return; }
+    const reloginLabel = e.target.getAttribute("data-relogin-acct");
+    if (reloginLabel !== null) { openLoginModal(reloginLabel); return; }
+    const labelAcctId = e.target.getAttribute("data-label-acct");
+    if (labelAcctId) { editAccountLabel(labelAcctId, e.target.getAttribute("data-cur-label") || ""); return; }
+    const removeAcctId = e.target.getAttribute("data-remove-acct");
+    if (removeAcctId) { removeAccount(removeAcctId, e.target.getAttribute("data-acct-email") || removeAcctId, false); return; }
+
     const copyVal = e.target.getAttribute("data-copy-text");
     if (copyVal) { copyText(copyVal); return; }
     const copyTarget = e.target.getAttribute("data-copy-target");
@@ -1517,6 +1979,7 @@
 
   refreshDashboard();
   refreshQuota(false);
+  refreshAccounts(false, false);
   connectLiveSessionsStream();
   setupAutoRefresh();
   setInterval(() => refreshQuota(false), 60000);

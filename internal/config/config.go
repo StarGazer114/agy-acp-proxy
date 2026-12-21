@@ -34,6 +34,7 @@ type Config struct {
 	WebUIRequireAPIKey          bool              `json:"webui_require_api_key"`
 	AgyBin                      string            `json:"agy_bin"`
 	AgyExtraArgs                []string          `json:"agy_extra_args"`
+	IsolatedDataDir             string            `json:"isolated_data_dir"`
 	MinimalSystemPrompt         bool              `json:"minimal_system_prompt"`
 	DefaultMode                 string            `json:"default_mode"`
 	ThinkingFormat              string            `json:"thinking_format"`
@@ -74,6 +75,7 @@ func DefaultConfig() Config {
 		WebUIRequireAPIKey:          true,
 		AgyBin:                      "",
 		AgyExtraArgs:                []string{},
+		IsolatedDataDir:             "./agy-isolated",
 		MinimalSystemPrompt:         false,
 		DefaultMode:                 ModeGateway,
 		ThinkingFormat:              ThinkingReasoningContent,
@@ -290,6 +292,9 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("AGY_BIN")); v != "" {
 		cfg.AgyBin = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGY_ISOLATED_DATA_DIR")); v != "" {
+		cfg.IsolatedDataDir = v
+	}
 	if v := strings.TrimSpace(os.Getenv("AGY_MINIMAL_SYSTEM_PROMPT")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.MinimalSystemPrompt = b
@@ -370,6 +375,7 @@ func parseFlags(args []string, cfg *Config) error {
 	fs.StringVar(&cfg.WebUIBasePath, "webui-path", cfg.WebUIBasePath, "WebUI URL base path")
 	fs.BoolVar(&cfg.WebUIRequireAPIKey, "webui-require-key", cfg.WebUIRequireAPIKey, "Require API key to access WebUI when api_key is configured")
 	fs.StringVar(&cfg.AgyBin, "agy-bin", cfg.AgyBin, "Path to local agy binary")
+	fs.StringVar(&cfg.IsolatedDataDir, "isolated-data-dir", cfg.IsolatedDataDir, "Directory for isolated agy runtime homes and multi-account store")
 	fs.BoolVar(&cfg.MinimalSystemPrompt, "minimal-system-prompt", cfg.MinimalSystemPrompt, "Use isolated zero-tool custom ACP agent to cut built-in system prompt tokens by ~70% without affecting normal agy usage")
 	fs.StringVar(&cfg.DefaultMode, "mode", cfg.DefaultMode, "Default mode: gateway or agent")
 	fs.StringVar(&cfg.ThinkingFormat, "thinking-format", cfg.ThinkingFormat, "Thinking format: reasoning_content, think_tags, or none")
@@ -405,6 +411,10 @@ func (c *Config) Normalize() {
 	c.AgyBin = strings.TrimSpace(c.AgyBin)
 	if c.AgyExtraArgs == nil {
 		c.AgyExtraArgs = []string{}
+	}
+	c.IsolatedDataDir = strings.TrimSpace(c.IsolatedDataDir)
+	if c.IsolatedDataDir == "" {
+		c.IsolatedDataDir = "./agy-isolated"
 	}
 	c.DefaultMode = strings.ToLower(strings.TrimSpace(c.DefaultMode))
 	c.ThinkingFormat = strings.ToLower(strings.TrimSpace(c.ThinkingFormat))
@@ -500,6 +510,28 @@ func IsValidMode(mode string) bool {
 // IsValidThinkingFormat reports whether format is a supported thinking output format.
 func IsValidThinkingFormat(format string) bool {
 	return format == ThinkingReasoningContent || format == ThinkingThinkTags || format == ThinkingNone
+}
+
+// ResolveIsolatedDataDir returns the absolute path to the isolated agy instance root directory.
+// Relative paths are resolved relative to the directory containing ConfigFilePath.
+func (c *Config) ResolveIsolatedDataDir() (string, error) {
+	raw := strings.TrimSpace(c.IsolatedDataDir)
+	if raw == "" {
+		raw = "./agy-isolated"
+	}
+	if !filepath.IsAbs(raw) {
+		cfgPath := strings.TrimSpace(c.ConfigFilePath)
+		if cfgPath != "" {
+			if absCfg, err := filepath.Abs(cfgPath); err == nil {
+				raw = filepath.Join(filepath.Dir(absCfg), raw)
+			}
+		}
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve isolated_data_dir %q: %w", c.IsolatedDataDir, err)
+	}
+	return abs, nil
 }
 
 // ResolveWorkspace returns the workspace path for the requested mode and optional header override,
