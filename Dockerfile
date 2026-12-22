@@ -14,7 +14,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/agy-acp-proxy ./cmd/agy-acp-proxy
 
 # -----------------------------------------------------------------------------
-# Variant 1: slim (no bundled agy binary; mount host agy + ~/.gemini)
+# Variant 1: slim (no bundled agy binary; mount host agy binary only)
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS slim
 
@@ -33,10 +33,11 @@ RUN chmod +x /usr/local/bin/agy-acp-proxy /usr/local/bin/docker-entrypoint.sh
 ENV HOME=/root \
     PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_LISTEN=0.0.0.0:8318 \
-    AGY_SESSION_STORE=/data/sessions.json
+    AGY_SESSION_STORE=/data/sessions.json \
+    AGY_ISOLATED_DATA_DIR=/data/agy-isolated
 
 EXPOSE 8318
-VOLUME ["/data", "/root/.gemini"]
+VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8318/healthz >/dev/null || exit 1

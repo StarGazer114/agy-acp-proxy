@@ -44,7 +44,7 @@ func TestHelperMockServerLogin(t *testing.T) {
 	}
 
 	fmt.Println("Open this URL in a browser to sign in with Google:")
-	fmt.Println("  https://accounts.google.com/o/oauth2/auth?client_id=srvtest&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=srv1")
+	fmt.Printf("%s\n", "  https://accounts.google.com/o/oauth2/auth?client_id=srvtest&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=srv1")
 	fmt.Println("Paste the authorization code (or full callback URL) and press Enter:")
 
 	reader := bufio.NewReader(os.Stdin)

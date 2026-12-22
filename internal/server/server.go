@@ -39,6 +39,7 @@ type Server struct {
 	accountMgr   *accounts.Manager
 	quotaFetcher *quota.Fetcher
 	multiQuota   *quota.MultiFetcher
+	failover     *failoverTracker
 	liveTracker  *liveSessionTracker
 	startedAt    time.Time
 	uiHandler    http.Handler
@@ -53,6 +54,7 @@ func New(cfg config.Config, agyBin string, acpClient *acp.Client, sessionMgr *se
 		agyBin:      agyBin,
 		acpClient:   acpClient,
 		sessionMgr:  sessionMgr,
+		failover:    newFailoverTracker(),
 		liveTracker: newLiveSessionTracker(),
 		startedAt:   time.Now().UTC(),
 		mux:         http.NewServeMux(),
@@ -150,7 +152,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", cfg.CORSAllowOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Session-Id, X-AGY-Mode, X-AGY-Cwd, X-AGY-Thinking-Format")
-		w.Header().Set("Access-Control-Expose-Headers", "X-AGY-Session-Id, X-AGY-Cache-Status, X-AGY-Cached-Messages, X-AGY-Mode, X-AGY-Prompt-Chunks, X-AGY-Routed-Model, X-AGY-Reasoning-Effort")
+		w.Header().Set("Access-Control-Expose-Headers", "X-AGY-Session-Id, X-AGY-Cache-Status, X-AGY-Cached-Messages, X-AGY-Mode, X-AGY-Prompt-Chunks, X-AGY-Routed-Model, X-AGY-Reasoning-Effort, X-AGY-Account-Id, X-AGY-Failover-Count")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -482,6 +484,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			"active_account_id":     activeAcctID,
 			"active_account_email":  activeAcctEmail,
 			"accounts_count":        acctsCount,
+			"auto_failover":         cfg.AutoFailover,
 			"default_mode":          cfg.DefaultMode,
 			"minimal_system_prompt": cfg.MinimalSystemPrompt,
 			"thinking_format":       cfg.ThinkingFormat,
@@ -559,7 +562,10 @@ func (s *Server) handleAccountReload(w http.ResponseWriter, r *http.Request) {
 
 	resetSessions := s.sessionMgr.MarkAllClosedInACP()
 	if s.accountMgr != nil {
-		_, activeHome, activeEnv := s.accountMgr.ActiveEnv()
+		activeAcct, activeHome, activeEnv := s.accountMgr.ActiveEnv()
+		if activeAcct != nil {
+			s.failover.ClearAccount(activeAcct.ID)
+		}
 		if err := s.acpClient.SwitchHome(ctx, activeHome, activeEnv); err != nil {
 			writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("重载 ACP 进程失败: %v", err), "upstream_error", "acp_reload_failed")
 			return
@@ -973,11 +979,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	explicitKey := resolveExplicitSessionKey(r, &req)
+	triedAccounts := map[string]bool{}
+	failoverCount := 0
 
-	// Pass empty reasoningEffort downstream because routed.UpstreamModelID already encodes
-	// the exact upstream thinking-level variant (or direct non-thinking model).
-	turn, err := s.sessionMgr.AcquireAndRoute(ctx, fp, explicitKey, routed.UpstreamModelID, "")
+	turn, err := s.acquireTurnWithFailover(ctx, fp, explicitKey, routed, triedAccounts, &failoverCount)
 	if err != nil {
+		if acp.IsQuotaExhaustedError(err) {
+			writeOpenAIError(w, http.StatusTooManyRequests, fmt.Sprintf("quota exhausted: %v", err), "rate_limit_error", "quota_exhausted")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to route agy session: %v", err), "api_error", "acp_route_error")
 		return
 	}
@@ -999,23 +1009,73 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		responseModel = turn.ModelID
 	}
 
+	if req.Stream {
+		setChatResponseHeaders(w, turn, mode, routed, len(promptChunks), failoverCount)
+		s.executeStreaming(ctx, w, cfg, &req, fp, explicitKey, routed, turn, promptChunks, responseModel, thinkingFormat, triedAccounts, start)
+		return
+	}
+	s.executeNonStreaming(ctx, w, cfg, &req, fp, explicitKey, routed, mode, turn, promptChunks, responseModel, thinkingFormat, triedAccounts, failoverCount, start)
+}
+
+func (s *Server) currentActiveAccountID() string {
+	if s.accountMgr == nil {
+		return ""
+	}
+	acct, _, _ := s.accountMgr.ActiveEnv()
+	if acct == nil {
+		return ""
+	}
+	return acct.ID
+}
+
+func setChatResponseHeaders(w http.ResponseWriter, turn *session.RoutedTurn, mode string, routed routedModelTarget, promptChunksCount, failoverCount int) {
 	w.Header().Set("X-AGY-Session-Id", turn.Record.SessionID)
 	w.Header().Set("X-AGY-Cache-Status", turn.CacheStatus)
 	w.Header().Set("X-AGY-Cached-Messages", fmt.Sprintf("%d/%d", turn.MatchedCount, turn.TotalCount))
 	w.Header().Set("X-AGY-Mode", mode)
-	w.Header().Set("X-AGY-Prompt-Chunks", fmt.Sprintf("%d", len(promptChunks)))
+	w.Header().Set("X-AGY-Prompt-Chunks", fmt.Sprintf("%d", promptChunksCount))
 	w.Header().Set("X-AGY-Routed-Model", routed.UpstreamModelID)
 	if routed.ResolvedEffort != "" {
 		w.Header().Set("X-AGY-Reasoning-Effort", routed.ResolvedEffort)
 	}
-
-	liveMeta := buildInitialLiveSession(&req, routed, turn, start)
-
-	if req.Stream {
-		s.executeStreaming(ctx, w, cfg, &req, turn, liveMeta, promptChunks, responseModel, thinkingFormat, start)
-		return
+	if turn.Record.AccountID != "" {
+		w.Header().Set("X-AGY-Account-Id", turn.Record.AccountID)
 	}
-	s.executeNonStreaming(ctx, w, turn, liveMeta, promptChunks, responseModel, thinkingFormat, start)
+	if failoverCount > 0 {
+		w.Header().Set("X-AGY-Failover-Count", fmt.Sprintf("%d", failoverCount))
+	}
+}
+
+func (s *Server) acquireTurnWithFailover(
+	ctx context.Context,
+	fp *session.RequestFingerprint,
+	explicitKey string,
+	routed routedModelTarget,
+	triedAccounts map[string]bool,
+	failoverCount *int,
+) (*session.RoutedTurn, error) {
+	for {
+		// Pass empty reasoningEffort downstream because routed.UpstreamModelID already encodes
+		// the exact upstream thinking-level variant (or direct non-thinking model).
+		turn, err := s.sessionMgr.AcquireAndRoute(ctx, fp, explicitKey, routed.UpstreamModelID, "")
+		if err == nil {
+			return turn, nil
+		}
+		if !acp.IsQuotaExhaustedError(err) {
+			return nil, err
+		}
+		outcome, foErr := s.tryAutoFailover(ctx, s.currentActiveAccountID(), routed.BaseModelID, err, triedAccounts)
+		if foErr != nil {
+			log.Printf("[failover] route retry failover error: %v", foErr)
+			return nil, err
+		}
+		if outcome == nil {
+			return nil, err
+		}
+		if failoverCount != nil {
+			*failoverCount = *failoverCount + 1
+		}
+	}
 }
 
 func (s *Server) ingestPrefixChunks(ctx context.Context, sessionID string, prefixChunks [][]acp.PromptBlock) error {
@@ -1033,11 +1093,14 @@ func (s *Server) executeStreaming(
 	w http.ResponseWriter,
 	cfg config.Config,
 	req *openai.ChatCompletionRequest,
+	fp *session.RequestFingerprint,
+	explicitKey string,
+	routed routedModelTarget,
 	turn *session.RoutedTurn,
-	liveMeta LiveSession,
 	promptChunks [][]acp.PromptBlock,
 	responseModel string,
 	thinkingFormat string,
+	triedAccounts map[string]bool,
 	start time.Time,
 ) {
 	flusher, ok := w.(http.Flusher)
@@ -1046,12 +1109,6 @@ func (s *Server) executeStreaming(
 		writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by response writer", "server_error", "stream_unsupported")
 		return
 	}
-
-	runID := s.liveTracker.Register(liveMeta)
-	var liveFinish *liveFinishResult
-	defer func() {
-		s.liveTracker.Finish(runID, liveFinish)
-	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1146,299 +1203,386 @@ func (s *Server) executeStreaming(
 		}}, nil)
 	}
 
-	emitDelta(openai.Delta{Role: "assistant"}, nil)
-
-	if err := ctx.Err(); err != nil {
-		elapsed := time.Since(start)
-		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
-		// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
-		s.sessionMgr.AbortTurnWithError(turn, false, true, elapsed, err)
-		return
-	}
-
-	if len(promptChunks) > 1 {
-		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
-			elapsed := time.Since(start)
-			s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, err)
-			errPayload, _ := json.Marshal(openai.ErrorResponse{
-				Error: openai.ErrorDetail{
-					Message: err.Error(),
-					Type:    "api_error",
-					Code:    "stream_error",
-				},
-			})
-			stopHeartbeat()
-			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
-			flusher.Flush()
-			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true err=%v (%s)",
-				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
-			return
+	writeStreamErr := func(err error) {
+		errType := "api_error"
+		errCode := "stream_error"
+		if acp.IsQuotaExhaustedError(err) {
+			errType = "rate_limit_error"
+			errCode = "quota_exhausted"
 		}
-	}
-
-	var contentBuf strings.Builder
-	var collectedToolCalls []openai.ToolCall
-	toolIndex := 0
-	thinkOpened := false
-	thinkClosed := false
-
-	closeThinkIfNeeded := func() {
-		if thinkingFormat == config.ThinkingThinkTags && thinkOpened && !thinkClosed {
-			tag := "\n</think>\n\n"
-			emitDelta(openai.Delta{Content: &tag}, nil)
-			thinkClosed = true
-		}
-	}
-
-	emitText := func(txt string) {
-		if txt == "" {
-			return
-		}
-		closeThinkIfNeeded()
-		contentBuf.WriteString(txt)
-		emitDelta(openai.Delta{Content: &txt}, nil)
-	}
-
-	emitToolCall := func(tc openai.ToolCall) {
-		closeThinkIfNeeded()
-		idx := toolIndex
-		toolIndex++
-		collectedToolCalls = append(collectedToolCalls, tc)
-
-		deltaTC := tc
-		deltaTC.Index = &idx
-		emitDelta(openai.Delta{ToolCalls: []openai.ToolCall{deltaTC}}, nil)
-	}
-
-	var toolParser *bridge.ToolStreamParser
-	if turn.Fingerprint.ToolsEnabled {
-		toolParser = bridge.NewToolStreamParser(emitText, emitToolCall)
-	}
-
-	finalBlocks := promptChunks[len(promptChunks)-1]
-	res, err := s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
-		switch u.SessionUpdate {
-		case "agent_thought_chunk":
-			txt := u.ExtractText()
-			if txt == "" {
-				return
-			}
-			s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
-			switch thinkingFormat {
-			case config.ThinkingReasoningContent:
-				emitDelta(openai.Delta{ReasoningContent: &txt}, nil)
-			case config.ThinkingThinkTags:
-				if !thinkOpened {
-					open := "<think>\n"
-					emitDelta(openai.Delta{Content: &open}, nil)
-					thinkOpened = true
-				}
-				emitDelta(openai.Delta{Content: &txt}, nil)
-			}
-		case "agent_message_chunk":
-			txt := u.ExtractText()
-			if txt == "" {
-				return
-			}
-			s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
-			if toolParser != nil {
-				toolParser.Feed(txt)
-			} else {
-				emitText(txt)
-			}
-		case "usage_update":
-			if u.Used > 0 {
-				turn.ContextUsed = u.Used
-			}
-			if u.Size > 0 {
-				turn.ContextWindowSize = u.Size
-			}
-			s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
-		}
-	})
-
-	if err != nil {
-		elapsed := time.Since(start)
-		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
-		s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, err)
 		errPayload, _ := json.Marshal(openai.ErrorResponse{
 			Error: openai.ErrorDetail{
 				Message: err.Error(),
-				Type:    "api_error",
-				Code:    "stream_error",
+				Type:    errType,
+				Code:    errCode,
 			},
 		})
 		stopHeartbeat()
 		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
 		flusher.Flush()
-		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true err=%v (%s)",
-			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+	}
+
+	emitDelta(openai.Delta{Role: "assistant"}, nil)
+	emittedAnyOutput := false
+
+	for {
+		liveMeta := buildInitialLiveSession(req, routed, turn, start)
+		runID := s.liveTracker.Register(liveMeta)
+
+		if err := ctx.Err(); err != nil {
+			elapsed := time.Since(start)
+			s.liveTracker.Finish(runID, &liveFinishResult{TotalLatency: elapsed, Failed: true})
+			// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
+			s.sessionMgr.AbortTurnWithError(turn, false, true, elapsed, err)
+			return
+		}
+
+		var attemptErr error
+		if len(promptChunks) > 1 {
+			if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
+				attemptErr = err
+			}
+		}
+
+		var contentBuf strings.Builder
+		var collectedToolCalls []openai.ToolCall
+		toolIndex := 0
+		thinkOpened := false
+		thinkClosed := false
+
+		closeThinkIfNeeded := func() {
+			if thinkingFormat == config.ThinkingThinkTags && thinkOpened && !thinkClosed {
+				tag := "\n</think>\n\n"
+				emitDelta(openai.Delta{Content: &tag}, nil)
+				thinkClosed = true
+			}
+		}
+
+		emitText := func(txt string) {
+			if txt == "" {
+				return
+			}
+			emittedAnyOutput = true
+			closeThinkIfNeeded()
+			contentBuf.WriteString(txt)
+			emitDelta(openai.Delta{Content: &txt}, nil)
+		}
+
+		emitToolCall := func(tc openai.ToolCall) {
+			emittedAnyOutput = true
+			closeThinkIfNeeded()
+			idx := toolIndex
+			toolIndex++
+			collectedToolCalls = append(collectedToolCalls, tc)
+
+			deltaTC := tc
+			deltaTC.Index = &idx
+			emitDelta(openai.Delta{ToolCalls: []openai.ToolCall{deltaTC}}, nil)
+		}
+
+		var toolParser *bridge.ToolStreamParser
+		if turn.Fingerprint.ToolsEnabled {
+			toolParser = bridge.NewToolStreamParser(emitText, emitToolCall)
+		}
+
+		var res *acp.SessionPromptResult
+		if attemptErr == nil {
+			finalBlocks := promptChunks[len(promptChunks)-1]
+			res, attemptErr = s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
+				switch u.SessionUpdate {
+				case "agent_thought_chunk":
+					txt := u.ExtractText()
+					if txt == "" {
+						return
+					}
+					s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
+					switch thinkingFormat {
+					case config.ThinkingReasoningContent:
+						emittedAnyOutput = true
+						emitDelta(openai.Delta{ReasoningContent: &txt}, nil)
+					case config.ThinkingThinkTags:
+						emittedAnyOutput = true
+						if !thinkOpened {
+							open := "<think>\n"
+							emitDelta(openai.Delta{Content: &open}, nil)
+							thinkOpened = true
+						}
+						emitDelta(openai.Delta{Content: &txt}, nil)
+					}
+				case "agent_message_chunk":
+					txt := u.ExtractText()
+					if txt == "" {
+						return
+					}
+					s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
+					if toolParser != nil {
+						toolParser.Feed(txt)
+					} else {
+						emitText(txt)
+					}
+				case "usage_update":
+					if u.Used > 0 {
+						turn.ContextUsed = u.Used
+					}
+					if u.Size > 0 {
+						turn.ContextWindowSize = u.Size
+					}
+					s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
+				}
+			})
+		}
+
+		if attemptErr != nil {
+			elapsed := time.Since(start)
+			failedAcctID := turn.Record.AccountID
+			if failedAcctID == "" {
+				failedAcctID = s.currentActiveAccountID()
+			}
+			s.liveTracker.Finish(runID, &liveFinishResult{TotalLatency: elapsed, Failed: true})
+			s.sessionMgr.AbortTurnWithError(turn, true, true, elapsed, attemptErr)
+
+			// Only fail over transparently if no content/thought/tool chunks have been emitted to the client yet.
+			if !emittedAnyOutput && acp.IsQuotaExhaustedError(attemptErr) {
+				outcome, foErr := s.tryAutoFailover(ctx, failedAcctID, routed.BaseModelID, attemptErr, triedAccounts)
+				if foErr != nil {
+					log.Printf("[failover] streaming failover error: %v", foErr)
+				} else if outcome != nil {
+					nextTurn, routeErr := s.acquireTurnWithFailover(ctx, fp, explicitKey, routed, triedAccounts, nil)
+					if routeErr != nil {
+						writeStreamErr(routeErr)
+						log.Printf("[chat] failover re-route failed model=%s stream=true err=%v (%s)",
+							routed.UpstreamModelID, routeErr, time.Since(start).Round(time.Millisecond))
+						return
+					}
+					nextBlocks, encErr := bridge.FormatMessagesToPromptBlocks(nextTurn.DeltaMessages, nextTurn.IsFullReplay)
+					if encErr != nil {
+						s.sessionMgr.AbortTurn(nextTurn, false)
+						writeStreamErr(encErr)
+						return
+					}
+					turn = nextTurn
+					promptChunks = bridge.ChunkPromptBlocks(nextBlocks, cfg.PromptChunkMaxBytes)
+					continue
+				}
+			}
+
+			writeStreamErr(attemptErr)
+			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true err=%v (%s)",
+				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, attemptErr, elapsed.Round(time.Millisecond))
+			return
+		}
+
+		if toolParser != nil {
+			toolParser.Flush()
+		}
+		closeThinkIfNeeded()
+
+		finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
+		emitDelta(openai.Delta{}, &finishReason)
+
+		elapsed := time.Since(start)
+		s.liveTracker.Finish(runID, &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed})
+		s.sessionMgr.CommitTurnWithUsage(turn, contentBuf.String(), collectedToolCalls, res.Usage, true, finishReason, elapsed)
+
+		includeUsage := cfg.StreamIncludeUsageByDefault
+		if req.StreamOptions != nil {
+			includeUsage = req.StreamOptions.IncludeUsage
+		}
+		usage := mapUsage(res.Usage)
+		if usage != nil && includeUsage {
+			emitChunk([]openai.ChunkChoice{}, usage)
+		}
+
+		stopHeartbeat()
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+
+		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true latency=%s",
+			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
 		return
 	}
-
-	if toolParser != nil {
-		toolParser.Flush()
-	}
-	closeThinkIfNeeded()
-
-	finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
-	emitDelta(openai.Delta{}, &finishReason)
-
-	elapsed := time.Since(start)
-	liveFinish = &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed}
-	s.sessionMgr.CommitTurnWithUsage(turn, contentBuf.String(), collectedToolCalls, res.Usage, true, finishReason, elapsed)
-
-	includeUsage := cfg.StreamIncludeUsageByDefault
-	if req.StreamOptions != nil {
-		includeUsage = req.StreamOptions.IncludeUsage
-	}
-	usage := mapUsage(res.Usage)
-	if usage != nil && includeUsage {
-		emitChunk([]openai.ChunkChoice{}, usage)
-	}
-
-	stopHeartbeat()
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
-
-	log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=true latency=%s",
-		turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
 }
 
 func (s *Server) executeNonStreaming(
 	ctx context.Context,
 	w http.ResponseWriter,
+	cfg config.Config,
+	req *openai.ChatCompletionRequest,
+	fp *session.RequestFingerprint,
+	explicitKey string,
+	routed routedModelTarget,
+	mode string,
 	turn *session.RoutedTurn,
-	liveMeta LiveSession,
 	promptChunks [][]acp.PromptBlock,
 	responseModel string,
 	thinkingFormat string,
+	triedAccounts map[string]bool,
+	failoverCount int,
 	start time.Time,
 ) {
-	runID := s.liveTracker.Register(liveMeta)
-	var liveFinish *liveFinishResult
-	defer func() {
-		s.liveTracker.Finish(runID, liveFinish)
-	}()
+	for {
+		liveMeta := buildInitialLiveSession(req, routed, turn, start)
+		runID := s.liveTracker.Register(liveMeta)
 
-	if err := ctx.Err(); err != nil {
-		elapsed := time.Since(start)
-		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
-		// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
-		s.sessionMgr.AbortTurnWithError(turn, false, false, elapsed, err)
-		writeOpenAIError(w, http.StatusRequestTimeout, fmt.Sprintf("request canceled before prompt send: %v", err), "invalid_request_error", "request_canceled")
-		return
-	}
-
-	if len(promptChunks) > 1 {
-		if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
+		if err := ctx.Err(); err != nil {
 			elapsed := time.Since(start)
-			s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, err)
-			writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", err), "api_error", "upstream_error")
-			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
-				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+			s.liveTracker.Finish(runID, &liveFinishResult{TotalLatency: elapsed, Failed: true})
+			// Prompt was never sent to ACP yet, so keep the warm session intact (invalidate=false).
+			s.sessionMgr.AbortTurnWithError(turn, false, false, elapsed, err)
+			setChatResponseHeaders(w, turn, mode, routed, len(promptChunks), failoverCount)
+			writeOpenAIError(w, http.StatusRequestTimeout, fmt.Sprintf("request canceled before prompt send: %v", err), "invalid_request_error", "request_canceled")
 			return
 		}
-	}
 
-	var thoughtBuf strings.Builder
-	var contentBuf strings.Builder
-	var collectedToolCalls []openai.ToolCall
-
-	var toolParser *bridge.ToolStreamParser
-	if turn.Fingerprint.ToolsEnabled {
-		toolParser = bridge.NewToolStreamParser(
-			func(txt string) { contentBuf.WriteString(txt) },
-			func(tc openai.ToolCall) { collectedToolCalls = append(collectedToolCalls, tc) },
-		)
-	}
-
-	finalBlocks := promptChunks[len(promptChunks)-1]
-	res, err := s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
-		switch u.SessionUpdate {
-		case "agent_thought_chunk":
-			if txt := u.ExtractText(); txt != "" {
-				s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
-				thoughtBuf.WriteString(txt)
+		var attemptErr error
+		if len(promptChunks) > 1 {
+			if err := s.ingestPrefixChunks(ctx, turn.Record.SessionID, promptChunks[:len(promptChunks)-1]); err != nil {
+				attemptErr = err
 			}
-		case "agent_message_chunk":
-			txt := u.ExtractText()
-			if txt == "" {
+		}
+
+		var thoughtBuf strings.Builder
+		var contentBuf strings.Builder
+		var collectedToolCalls []openai.ToolCall
+
+		var toolParser *bridge.ToolStreamParser
+		if turn.Fingerprint.ToolsEnabled {
+			toolParser = bridge.NewToolStreamParser(
+				func(txt string) { contentBuf.WriteString(txt) },
+				func(tc openai.ToolCall) { collectedToolCalls = append(collectedToolCalls, tc) },
+			)
+		}
+
+		var res *acp.SessionPromptResult
+		if attemptErr == nil {
+			finalBlocks := promptChunks[len(promptChunks)-1]
+			res, attemptErr = s.acpClient.PromptStream(ctx, turn.Record.SessionID, finalBlocks, func(u acp.SessionUpdatePayload) {
+				switch u.SessionUpdate {
+				case "agent_thought_chunk":
+					if txt := u.ExtractText(); txt != "" {
+						s.liveTracker.RecordChunk(runID, livePhaseThinking, utf8.RuneCountInString(txt), time.Now())
+						thoughtBuf.WriteString(txt)
+					}
+				case "agent_message_chunk":
+					txt := u.ExtractText()
+					if txt == "" {
+						return
+					}
+					s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
+					if toolParser != nil {
+						toolParser.Feed(txt)
+					} else {
+						contentBuf.WriteString(txt)
+					}
+				case "usage_update":
+					if u.Used > 0 {
+						turn.ContextUsed = u.Used
+					}
+					if u.Size > 0 {
+						turn.ContextWindowSize = u.Size
+					}
+					s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
+				}
+			})
+		}
+
+		if attemptErr != nil {
+			elapsed := time.Since(start)
+			failedAcctID := turn.Record.AccountID
+			if failedAcctID == "" {
+				failedAcctID = s.currentActiveAccountID()
+			}
+			s.liveTracker.Finish(runID, &liveFinishResult{TotalLatency: elapsed, Failed: true})
+			s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, attemptErr)
+
+			if acp.IsQuotaExhaustedError(attemptErr) {
+				outcome, foErr := s.tryAutoFailover(ctx, failedAcctID, routed.BaseModelID, attemptErr, triedAccounts)
+				if foErr != nil {
+					log.Printf("[failover] non-streaming failover error: %v", foErr)
+				} else if outcome != nil {
+					failoverCount++
+					nextTurn, routeErr := s.acquireTurnWithFailover(ctx, fp, explicitKey, routed, triedAccounts, &failoverCount)
+					if routeErr != nil {
+						if acp.IsQuotaExhaustedError(routeErr) {
+							writeOpenAIError(w, http.StatusTooManyRequests, fmt.Sprintf("quota exhausted: %v", routeErr), "rate_limit_error", "quota_exhausted")
+						} else {
+							writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("failed to route agy session after failover: %v", routeErr), "api_error", "acp_route_error")
+						}
+						return
+					}
+					nextBlocks, encErr := bridge.FormatMessagesToPromptBlocks(nextTurn.DeltaMessages, nextTurn.IsFullReplay)
+					if encErr != nil {
+						s.sessionMgr.AbortTurn(nextTurn, false)
+						writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("failed to encode messages: %v", encErr), "invalid_request_error", "invalid_content")
+						return
+					}
+					turn = nextTurn
+					promptChunks = bridge.ChunkPromptBlocks(nextBlocks, cfg.PromptChunkMaxBytes)
+					continue
+				}
+				setChatResponseHeaders(w, turn, mode, routed, len(promptChunks), failoverCount)
+				writeOpenAIError(w, http.StatusTooManyRequests, fmt.Sprintf("agy prompt failed (quota exhausted): %v", attemptErr), "rate_limit_error", "quota_exhausted")
+				log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
+					turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, attemptErr, elapsed.Round(time.Millisecond))
 				return
 			}
-			s.liveTracker.RecordChunk(runID, livePhaseAnswering, utf8.RuneCountInString(txt), time.Now())
-			if toolParser != nil {
-				toolParser.Feed(txt)
-			} else {
-				contentBuf.WriteString(txt)
-			}
-		case "usage_update":
-			if u.Used > 0 {
-				turn.ContextUsed = u.Used
-			}
-			if u.Size > 0 {
-				turn.ContextWindowSize = u.Size
-			}
-			s.liveTracker.UpdateContextUsage(runID, u.Used, u.Size)
-		}
-	})
 
-	if err != nil {
+			setChatResponseHeaders(w, turn, mode, routed, len(promptChunks), failoverCount)
+			writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", attemptErr), "api_error", "upstream_error")
+			log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
+				turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, attemptErr, elapsed.Round(time.Millisecond))
+			return
+		}
+
+		if toolParser != nil {
+			toolParser.Flush()
+		}
+
+		rawAnswer := contentBuf.String()
+		finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
 		elapsed := time.Since(start)
-		liveFinish = &liveFinishResult{TotalLatency: elapsed, Failed: true}
-		s.sessionMgr.AbortTurnWithError(turn, true, false, elapsed, err)
-		writeOpenAIError(w, http.StatusBadGateway, fmt.Sprintf("agy prompt failed: %v", err), "api_error", "upstream_error")
-		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false err=%v (%s)",
-			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, err, elapsed.Round(time.Millisecond))
+		s.liveTracker.Finish(runID, &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed})
+		s.sessionMgr.CommitTurnWithUsage(turn, rawAnswer, collectedToolCalls, res.Usage, false, finishReason, elapsed)
+
+		msg := openai.ResponseMessage{
+			Role:      "assistant",
+			ToolCalls: collectedToolCalls,
+		}
+
+		finalText := rawAnswer
+		if thinkingFormat == config.ThinkingThinkTags && thoughtBuf.Len() > 0 {
+			if finalText != "" {
+				finalText = "<think>\n" + thoughtBuf.String() + "\n</think>\n\n" + finalText
+			} else {
+				finalText = "<think>\n" + thoughtBuf.String() + "\n</think>"
+			}
+		} else if thinkingFormat == config.ThinkingReasoningContent && thoughtBuf.Len() > 0 {
+			msg.ReasoningContent = thoughtBuf.String()
+		}
+
+		if finalText != "" || len(collectedToolCalls) == 0 {
+			msg.Content = &finalText
+		}
+
+		resp := openai.ChatCompletionResponse{
+			ID:      newCompletionID(),
+			Object:  "chat.completion",
+			Created: time.Now().Unix(),
+			Model:   responseModel,
+			Choices: []openai.Choice{{
+				Index:        0,
+				Message:      msg,
+				FinishReason: finishReason,
+			}},
+			Usage: mapUsage(res.Usage),
+		}
+
+		setChatResponseHeaders(w, turn, mode, routed, len(promptChunks), failoverCount)
+		writeJSON(w, http.StatusOK, resp)
+		log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false latency=%s",
+			turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
 		return
 	}
-
-	if toolParser != nil {
-		toolParser.Flush()
-	}
-
-	rawAnswer := contentBuf.String()
-	finishReason := mapFinishReason(res.StopReason, len(collectedToolCalls) > 0)
-	elapsed := time.Since(start)
-	liveFinish = &liveFinishResult{Usage: res.Usage, TotalLatency: elapsed}
-	s.sessionMgr.CommitTurnWithUsage(turn, rawAnswer, collectedToolCalls, res.Usage, false, finishReason, elapsed)
-
-	msg := openai.ResponseMessage{
-		Role:      "assistant",
-		ToolCalls: collectedToolCalls,
-	}
-
-	finalText := rawAnswer
-	if thinkingFormat == config.ThinkingThinkTags && thoughtBuf.Len() > 0 {
-		if finalText != "" {
-			finalText = "<think>\n" + thoughtBuf.String() + "\n</think>\n\n" + finalText
-		} else {
-			finalText = "<think>\n" + thoughtBuf.String() + "\n</think>"
-		}
-	} else if thinkingFormat == config.ThinkingReasoningContent && thoughtBuf.Len() > 0 {
-		msg.ReasoningContent = thoughtBuf.String()
-	}
-
-	if finalText != "" || len(collectedToolCalls) == 0 {
-		msg.Content = &finalText
-	}
-
-	resp := openai.ChatCompletionResponse{
-		ID:      newCompletionID(),
-		Object:  "chat.completion",
-		Created: time.Now().Unix(),
-		Model:   responseModel,
-		Choices: []openai.Choice{{
-			Index:        0,
-			Message:      msg,
-			FinishReason: finishReason,
-		}},
-		Usage: mapUsage(res.Usage),
-	}
-
-	writeJSON(w, http.StatusOK, resp)
-	log.Printf("[chat] %s session=%s matched=%d/%d chunks=%d model=%s stream=false latency=%s",
-		turn.CacheStatus, turn.Record.SessionID, turn.MatchedCount, turn.TotalCount, len(promptChunks), turn.ModelID, elapsed.Round(time.Millisecond))
 }
 
 func resolveThinkingFormat(cfg config.Config, r *http.Request) string {

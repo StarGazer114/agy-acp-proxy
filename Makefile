@@ -20,6 +20,8 @@ cross-build:
 	@mkdir -p $(DIST_DIR)
 	CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-linux-amd64 $(PKG)
 	CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-linux-arm64 $(PKG)
+	CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-android-arm64 $(PKG)
+	CGO_ENABLED=0 GOOS=android GOARCH=amd64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-android-amd64 $(PKG)
 	CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-darwin-amd64 $(PKG)
 	CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-darwin-arm64 $(PKG)
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o $(DIST_DIR)/$(BINARY)-windows-amd64.exe $(PKG)

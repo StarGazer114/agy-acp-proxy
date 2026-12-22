@@ -283,6 +283,17 @@
               </div>
             </div>
             <div id="accountsAlert" class="alert hidden" role="alert"></div>
+            <div id="accountsFailoverBar" class="failover-bar">
+              <div class="failover-bar-main">
+                <label class="failover-toggle-label">
+                  <input id="accountsAutoFailoverToggle" type="checkbox">
+                  <span><strong>429 额度耗尽自动故障转移</strong></span>
+                </label>
+                <span id="accountsFailoverDesc" class="muted">触发 429 / 限额时自动切换至剩余额度最高的备用账号并无损重建上下文（冷却 300s）</span>
+              </div>
+              <span id="accountsFailoverBadge" class="badge badge-muted">已关闭</span>
+            </div>
+            <div id="accountsFailoverLog" class="failover-log hidden"></div>
             <div id="accountsGrid" class="accounts-grid">
               <div class="empty">正在加载账号列表...</div>
             </div>
@@ -423,11 +434,18 @@
                   <label class="form-field">额度缓存秒数 (<code>quota_cache_ttl_seconds</code>)
                     <input id="cfg_quota_cache_ttl_seconds" class="input mono" type="number" min="5">
                   </label>
+                  <label class="form-field">429 故障转移冷却秒数 (<code>auto_failover_cooldown_seconds</code>)
+                    <input id="cfg_auto_failover_cooldown_seconds" class="input mono" type="number" min="10">
+                  </label>
                   <label class="form-field">WebUI 路径 (<code>webui_base_path</code> *重启生效)
                     <input id="cfg_webui_base_path" class="input mono" type="text">
                   </label>
                   <label class="form-field full">agy 额外启动参数 (<code>agy_extra_args</code> 每行一个 *重启生效)
                     <textarea id="cfg_agy_extra_args" class="input textarea-sm" rows="2"></textarea>
+                  </label>
+                  <label class="form-field checkbox-row full">
+                    <input id="cfg_auto_failover" type="checkbox">
+                    <span>429 额度耗尽自动故障转移：命中 429 / 限额时自动切至同模型族剩余额度最高的备用隔离账号并无损重建上下文，热生效 (<code>auto_failover</code>)</span>
                   </label>
                   <label class="form-field checkbox-row full">
                     <input id="cfg_minimal_system_prompt" type="checkbox">

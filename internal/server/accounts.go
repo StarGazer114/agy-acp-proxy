@@ -16,8 +16,9 @@ import (
 
 type accountItemResponse struct {
 	accounts.Account
-	Active bool            `json:"active"`
-	Quota  *quota.Snapshot `json:"quota,omitempty"`
+	Active    bool                 `json:"active"`
+	Quota     *quota.Snapshot      `json:"quota,omitempty"`
+	Cooldowns map[string]time.Time `json:"cooldowns,omitempty"`
 }
 
 // SetAccountManager enables host-isolated multi-account management on the server.
@@ -162,11 +163,13 @@ func (s *Server) handleAccountsList(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 
+	now := time.Now().UTC()
 	items := make([]accountItemResponse, 0, len(list))
 	for _, acct := range list {
 		item := accountItemResponse{
-			Account: acct,
-			Active:  acct.ID == activeID,
+			Account:   acct,
+			Active:    acct.ID == activeID,
+			Cooldowns: s.failover.ActiveCooldowns(acct.ID, now),
 		}
 		if quotas != nil {
 			if snap, ok := quotas[acct.ID]; ok {
@@ -189,11 +192,15 @@ func (s *Server) handleAccountsList(w http.ResponseWriter, r *http.Request) {
 		items = append(items, item)
 	}
 
+	cfg := s.getConfig()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"isolated":          true,
-		"isolated_data_dir": s.accountMgr.DataDir(),
-		"active_account_id": activeID,
-		"accounts":          items,
+		"isolated":                       true,
+		"isolated_data_dir":              s.accountMgr.DataDir(),
+		"active_account_id":              activeID,
+		"auto_failover":                  cfg.AutoFailover,
+		"auto_failover_cooldown_seconds": cfg.AutoFailoverCooldownSeconds,
+		"recent_failovers":               s.failover.RecentEvents(),
+		"accounts":                       items,
 	})
 }
 
@@ -253,6 +260,7 @@ func (s *Server) handleAccountLoginComplete(w http.ResponseWriter, r *http.Reque
 	if s.multiQuota != nil {
 		s.multiQuota.InvalidateAccount(acct.ID)
 	}
+	s.failover.ClearAccount(acct.ID)
 
 	wantActivate := !hadAccounts
 	if body.Activate != nil {
@@ -472,6 +480,7 @@ func (s *Server) handleAccountRemove(w http.ResponseWriter, r *http.Request) {
 	if s.multiQuota != nil {
 		s.multiQuota.RemoveAccount(targetID)
 	}
+	s.failover.ClearAccount(targetID)
 	removedSessions := s.sessionMgr.RemoveAccountSessions(targetID)
 
 	var nextQuota *quota.Snapshot
@@ -525,6 +534,7 @@ func (s *Server) activateIsolatedAccount(ctx context.Context, accountID string) 
 	if err != nil {
 		return nil, err
 	}
+	s.failover.ClearAccount(acct.ID)
 
 	resetSessions := s.sessionMgr.MarkAllClosedInACP()
 	s.sessionMgr.SetActiveAccount(acct.ID)

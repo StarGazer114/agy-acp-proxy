@@ -35,6 +35,8 @@ type Config struct {
 	AgyBin                      string            `json:"agy_bin"`
 	AgyExtraArgs                []string          `json:"agy_extra_args"`
 	IsolatedDataDir             string            `json:"isolated_data_dir"`
+	AutoFailover                bool              `json:"auto_failover"`
+	AutoFailoverCooldownSeconds int               `json:"auto_failover_cooldown_seconds"`
 	MinimalSystemPrompt         bool              `json:"minimal_system_prompt"`
 	DefaultMode                 string            `json:"default_mode"`
 	ThinkingFormat              string            `json:"thinking_format"`
@@ -76,6 +78,8 @@ func DefaultConfig() Config {
 		AgyBin:                      "",
 		AgyExtraArgs:                []string{},
 		IsolatedDataDir:             "./agy-isolated",
+		AutoFailover:                false,
+		AutoFailoverCooldownSeconds: 300,
 		MinimalSystemPrompt:         false,
 		DefaultMode:                 ModeGateway,
 		ThinkingFormat:              ThinkingReasoningContent,
@@ -295,6 +299,16 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("AGY_ISOLATED_DATA_DIR")); v != "" {
 		cfg.IsolatedDataDir = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGY_AUTO_FAILOVER")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.AutoFailover = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGY_AUTO_FAILOVER_COOLDOWN_SECONDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.AutoFailoverCooldownSeconds = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("AGY_MINIMAL_SYSTEM_PROMPT")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.MinimalSystemPrompt = b
@@ -376,6 +390,8 @@ func parseFlags(args []string, cfg *Config) error {
 	fs.BoolVar(&cfg.WebUIRequireAPIKey, "webui-require-key", cfg.WebUIRequireAPIKey, "Require API key to access WebUI when api_key is configured")
 	fs.StringVar(&cfg.AgyBin, "agy-bin", cfg.AgyBin, "Path to local agy binary")
 	fs.StringVar(&cfg.IsolatedDataDir, "isolated-data-dir", cfg.IsolatedDataDir, "Directory for isolated agy runtime homes and multi-account store")
+	fs.BoolVar(&cfg.AutoFailover, "auto-failover", cfg.AutoFailover, "Automatically fail over to another isolated account with remaining quota on 429 / quota exhaustion")
+	fs.IntVar(&cfg.AutoFailoverCooldownSeconds, "auto-failover-cooldown", cfg.AutoFailoverCooldownSeconds, "Cooldown seconds after an account hits 429 before retrying that model family")
 	fs.BoolVar(&cfg.MinimalSystemPrompt, "minimal-system-prompt", cfg.MinimalSystemPrompt, "Use isolated zero-tool custom ACP agent to cut built-in system prompt tokens by ~70% without affecting normal agy usage")
 	fs.StringVar(&cfg.DefaultMode, "mode", cfg.DefaultMode, "Default mode: gateway or agent")
 	fs.StringVar(&cfg.ThinkingFormat, "thinking-format", cfg.ThinkingFormat, "Thinking format: reasoning_content, think_tags, or none")
@@ -415,6 +431,9 @@ func (c *Config) Normalize() {
 	c.IsolatedDataDir = strings.TrimSpace(c.IsolatedDataDir)
 	if c.IsolatedDataDir == "" {
 		c.IsolatedDataDir = "./agy-isolated"
+	}
+	if c.AutoFailoverCooldownSeconds <= 0 {
+		c.AutoFailoverCooldownSeconds = 300
 	}
 	c.DefaultMode = strings.ToLower(strings.TrimSpace(c.DefaultMode))
 	c.ThinkingFormat = strings.ToLower(strings.TrimSpace(c.ThinkingFormat))
@@ -498,6 +517,9 @@ func (c *Config) Validate() error {
 	}
 	if c.QuotaCacheTTLSeconds < 5 {
 		return fmt.Errorf("quota_cache_ttl_seconds must be >= 5")
+	}
+	if c.AutoFailoverCooldownSeconds < 10 {
+		return fmt.Errorf("auto_failover_cooldown_seconds must be >= 10")
 	}
 	return nil
 }

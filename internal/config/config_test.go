@@ -147,3 +147,30 @@ func TestNewUpgradeConfigDefaultsRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("expected error for quota_cache_ttl_seconds=4")
 	}
 }
+
+func TestAutoFailoverConfigDefaultsAndValidation(t *testing.T) {
+	def := DefaultConfig()
+	if def.AutoFailover {
+		t.Fatalf("expected AutoFailover to default to false")
+	}
+	if def.AutoFailoverCooldownSeconds != 300 {
+		t.Fatalf("expected AutoFailoverCooldownSeconds=300, got %d", def.AutoFailoverCooldownSeconds)
+	}
+
+	t.Setenv("AGY_AUTO_FAILOVER", "true")
+	t.Setenv("AGY_AUTO_FAILOVER_COOLDOWN_SECONDS", "90")
+	cfg, err := Load([]string{"--auto-failover-cooldown", "45"})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.AutoFailover || cfg.AutoFailoverCooldownSeconds != 45 {
+		t.Fatalf("unexpected auto_failover config: enabled=%v cooldown=%d", cfg.AutoFailover, cfg.AutoFailoverCooldownSeconds)
+	}
+
+	invalid := DefaultConfig()
+	invalid.AutoFailoverCooldownSeconds = 5
+	if err := invalid.Validate(); err == nil {
+		t.Fatalf("expected error for auto_failover_cooldown_seconds=5")
+	}
+}
+

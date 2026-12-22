@@ -256,6 +256,34 @@ func TestHelperMockACP(t *testing.T) {
 					promptStr := incomingText.String()
 					sessionHistory[p.SessionID] = append(sessionHistory[p.SessionID], promptStr)
 
+					if homeDir := os.Getenv("HOME"); homeDir != "" {
+						if failBytes, fErr := os.ReadFile(filepath.Join(homeDir, ".mock-fail-429")); fErr == nil {
+							mode429 := strings.TrimSpace(string(failBytes))
+							if mode429 == "mid-stream" {
+								writeFrame(map[string]interface{}{
+									"jsonrpc": "2.0",
+									"method":  "session/update",
+									"params": map[string]interface{}{
+										"sessionId": p.SessionID,
+										"update": map[string]interface{}{
+											"sessionUpdate": "agent_message_chunk",
+											"content":       map[string]string{"type": "text", "text": "partial "},
+										},
+									},
+								})
+							}
+							writeFrame(map[string]interface{}{
+								"jsonrpc": "2.0",
+								"id":      msg.ID,
+								"error": map[string]interface{}{
+									"code":    -32001,
+									"message": "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded for this account",
+								},
+							})
+							continue
+						}
+					}
+
 					// Test permission callback on special trigger.
 					if strings.Contains(promptStr, "TRIGGER_PERM") {
 						writeFrame(map[string]interface{}{

@@ -39,7 +39,7 @@ func TestHelperMockAgyLogin(t *testing.T) {
 	// mock-login: print official-style Google OAuth URL and wait for one line on stdin.
 	fmt.Println("Open this URL in a browser to sign in with Google:")
 	fmt.Println("")
-	fmt.Println("  https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=mockstate")
+	fmt.Printf("%s\n", "  https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=mockstate")
 	fmt.Println("")
 	fmt.Println("Paste the authorization code (or full callback URL) and press Enter:")
 

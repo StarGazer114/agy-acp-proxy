@@ -519,16 +519,53 @@
     }
   }
 
+  function fmtCooldownRemaining(untilStr) {
+    if (!untilStr) return "";
+    const diffSec = Math.ceil((new Date(untilStr).getTime() - Date.now()) / 1000);
+    if (!Number.isFinite(diffSec) || diffSec <= 0) return "";
+    if (diffSec < 60) return `${diffSec}s`;
+    const m = Math.ceil(diffSec / 60);
+    return `${m}m`;
+  }
+
   function renderAccountsState(data) {
     const accounts = (data && data.accounts) || [];
     const activeId = (data && data.active_account_id) || "";
     const isoDir = (data && data.isolated_data_dir) || "";
+    const autoFailover = Boolean(data && data.auto_failover);
+    const cooldownSec = Number((data && data.auto_failover_cooldown_seconds) || 300);
+    const recentFailovers = (data && data.recent_failovers) || [];
 
     if ($("navAccountCount")) $("navAccountCount").textContent = String(accounts.length);
     if ($("accountsIsolatedInfo") && isoDir) {
       $("accountsIsolatedInfo").textContent = `独立隔离运行目录: ${isoDir}（完全不读写宿主机 ~/.gemini）`;
     }
     if ($("accountsAlert")) $("accountsAlert").classList.add("hidden");
+
+    const foToggle = $("accountsAutoFailoverToggle");
+    const foBadge = $("accountsFailoverBadge");
+    const foDesc = $("accountsFailoverDesc");
+    const foLog = $("accountsFailoverLog");
+    if (foToggle) foToggle.checked = autoFailover;
+    if (foBadge) {
+      foBadge.textContent = autoFailover ? "已开启" : "已关闭";
+      foBadge.className = autoFailover ? "badge badge-ok" : "badge badge-muted";
+    }
+    if (foDesc) {
+      foDesc.textContent = `触发 429 / 限额时自动切换至同模型族剩余额度最高的备用账号并无损重建上下文（冷却 ${cooldownSec}s）`;
+    }
+    if (foLog) {
+      if (recentFailovers.length > 0) {
+        const latest = recentFailovers[0];
+        const fromTxt = latest.from_email || latest.from_account_id || "?";
+        const toTxt = latest.to_email || latest.to_account_id || "?";
+        const famTxt = (latest.family || "model").toUpperCase();
+        foLog.textContent = `最近自动故障转移 (${fmtShortTime(latest.timestamp)})：${fromTxt} → ${toTxt} [${famTxt} · ${latest.model_id || "-"}]`;
+        foLog.classList.remove("hidden");
+      } else {
+        foLog.classList.add("hidden");
+      }
+    }
 
     // Overview quick switcher & empty CTA
     const switchRow = $("quotaQuickSwitchRow");
@@ -570,6 +607,14 @@
       if (isActive) badges.push('<span class="badge badge-ok">当前使用中</span>');
       if (a.tier_name) badges.push(`<span class="badge badge-purple">${esc(a.tier_name)}</span>`);
       if (q && q.account && q.account.token_expired) badges.push('<span class="badge badge-warn">Token 待续期</span>');
+      if (a.cooldowns && typeof a.cooldowns === "object") {
+        for (const [fam, until] of Object.entries(a.cooldowns)) {
+          const rem = fmtCooldownRemaining(until);
+          if (rem) {
+            badges.push(`<span class="badge badge-warn" title="429 冷却截止 ${esc(fmtDateTime(until))}">${esc(fam.toUpperCase())} 冷却 ${esc(rem)}</span>`);
+          }
+        }
+      }
 
       let quotaHTML = '<div class="muted" style="font-size:12px;">点击「刷新全部额度」查看各模型额度</div>';
       if (q && q.error && !q.available) {
@@ -614,6 +659,34 @@
           </div>
         </div>`;
     }).join("");
+  }
+
+  async function toggleAutoFailoverFromAccounts(enabled) {
+    const toggle = $("accountsAutoFailoverToggle");
+    if (toggle) toggle.disabled = true;
+    try {
+      const res = await apiFetch("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_failover: Boolean(enabled) }),
+      });
+      if (configLoaded && res && res.config) {
+        fillConfigForm(res.config);
+        savedConfigSnapshot = JSON.stringify(collectConfigFromForm());
+        updateSaveBarVisibility();
+      }
+      if (lastAccountsData) {
+        lastAccountsData.auto_failover = Boolean(enabled);
+        renderAccountsState(lastAccountsData);
+      }
+      refreshDashboard();
+      showToast(enabled ? "已开启 429 自动故障转移（热生效）" : "已关闭 429 自动故障转移");
+    } catch (err) {
+      if (toggle) toggle.checked = !enabled;
+      showToast("切换自动故障转移失败: " + err.message, true);
+    } finally {
+      if (toggle) toggle.disabled = false;
+    }
   }
 
   async function switchAccount(accountId, force) {
@@ -945,10 +1018,11 @@
 
     const agentTxt = health.agent && health.agent.name ? `${health.agent.name} ${health.agent.version || ""}` : "等待连接";
     const minimalTxt = health.minimal_system_prompt ? " · 极简提示词" : "";
+    const foTxt = health.auto_failover ? " · 429自动切号" : "";
     const acctTxt = health.isolated
       ? (health.active_account_email ? ` · 隔离账号 ${health.active_account_email}` : " · 隔离实例(未登录)")
       : "";
-    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}${minimalTxt}${acctTxt}`;
+    $("systemMeta").textContent = `${agentTxt} · 运行 ${fmtDurationSec(health.uptime_seconds)} · 模式 ${health.default_mode || "gateway"}${minimalTxt}${foTxt}${acctTxt}`;
 
     if ($("navAccountCount") && typeof health.accounts_count === "number") {
       $("navAccountCount").textContent = String(health.accounts_count);
@@ -1657,6 +1731,8 @@
     $("cfg_debug").checked = Boolean(cfg.debug);
     $("cfg_agy_bin").value = cfg.agy_bin || "";
     if ($("cfg_isolated_data_dir")) $("cfg_isolated_data_dir").value = cfg.isolated_data_dir || "./agy-isolated";
+    if ($("cfg_auto_failover")) $("cfg_auto_failover").checked = Boolean(cfg.auto_failover);
+    if ($("cfg_auto_failover_cooldown_seconds")) $("cfg_auto_failover_cooldown_seconds").value = Number.isFinite(cfg.auto_failover_cooldown_seconds) && cfg.auto_failover_cooldown_seconds >= 10 ? cfg.auto_failover_cooldown_seconds : 300;
     $("cfg_agy_extra_args").value = (cfg.agy_extra_args || []).join("\n");
     $("cfg_minimal_system_prompt").checked = Boolean(cfg.minimal_system_prompt);
     $("cfg_default_mode").value = cfg.default_mode || "gateway";
@@ -1698,6 +1774,8 @@
       webui_require_api_key: $("cfg_webui_require_api_key").checked,
       agy_bin: $("cfg_agy_bin").value.trim(),
       isolated_data_dir: $("cfg_isolated_data_dir") ? $("cfg_isolated_data_dir").value.trim() : "./agy-isolated",
+      auto_failover: $("cfg_auto_failover") ? $("cfg_auto_failover").checked : false,
+      auto_failover_cooldown_seconds: $("cfg_auto_failover_cooldown_seconds") ? numOr("cfg_auto_failover_cooldown_seconds", 10, 300) : 300,
       agy_extra_args: extraArgs,
       minimal_system_prompt: $("cfg_minimal_system_prompt").checked,
       default_mode: $("cfg_default_mode").value,
@@ -1754,6 +1832,7 @@
       updateSaveBarVisibility();
       showToast(res.restart_required ? "已保存（部分启动项需重启生效）" : "配置已保存并热生效");
       refreshDashboard();
+      if (accountsLoaded) refreshAccounts(false, false);
     } catch (err) {
       showToast("保存失败: " + err.message, true);
     }
@@ -1828,6 +1907,11 @@
   if ($("btnQuickAddAccount")) $("btnQuickAddAccount").addEventListener("click", () => openLoginModal(""));
   if ($("btnEmptyLoginAccount")) $("btnEmptyLoginAccount").addEventListener("click", () => openLoginModal(""));
   if ($("btnRefreshAllAccounts")) $("btnRefreshAllAccounts").addEventListener("click", () => refreshAccounts(true, true));
+  if ($("accountsAutoFailoverToggle")) {
+    $("accountsAutoFailoverToggle").addEventListener("change", (e) => {
+      toggleAutoFailoverFromAccounts(Boolean(e.target.checked));
+    });
+  }
   if ($("quickAccountSelect")) {
     $("quickAccountSelect").addEventListener("change", (e) => {
       const targetId = e.target.value;

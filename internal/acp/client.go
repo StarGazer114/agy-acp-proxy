@@ -115,6 +115,56 @@ func IsAuthRequiredError(err error) bool {
 	return strings.Contains(msg, "authentication required") || strings.Contains(msg, "(-32000)")
 }
 
+// IsQuotaExhaustedError reports whether an ACP error indicates an upstream HTTP 429 / quota / rate-limit exhaustion.
+func IsQuotaExhaustedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if IsAuthRequiredError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"resource_exhausted",
+		"resource exhausted",
+		"too many requests",
+		"quota exceeded",
+		"quota exhausted",
+		"quota limit",
+		"insufficient quota",
+		"out of quota",
+		"usage limit",
+		"weekly limit",
+		"5-hour limit",
+		"5h limit",
+		"rate limit",
+		"ratelimit",
+		"capacity exhausted",
+		"model_capacity_exhausted",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return containsIsolatedCode429(msg)
+}
+
+func containsIsolatedCode429(s string) bool {
+	for i := 0; i <= len(s)-3; i++ {
+		if s[i] == '4' && s[i+1] == '2' && s[i+2] == '9' {
+			prevIsDigit := i > 0 && s[i-1] >= '0' && s[i-1] <= '9'
+			nextIsDigit := i+3 < len(s) && s[i+3] >= '0' && s[i+3] <= '9'
+			if !prevIsDigit && !nextIsDigit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func hasGeminiDirFlag(args []string) bool {
 	for _, a := range args {
 		if a == "--gemini-dir" || a == "--gemini_dir" ||

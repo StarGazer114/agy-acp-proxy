@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Replace <your-user> with the system user that logged in to `agy`
+# Replace <your-user> with the system user that runs agy-acp-proxy (accounts are isolated in agy-isolated/)
 # (for root, set User=root, WorkingDirectory=/opt/agy-acp-proxy, HOME=/root)
 User=<your-user>
 WorkingDirectory=/opt/agy-acp-proxy
